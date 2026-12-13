@@ -1,0 +1,163 @@
+"""CPU regressions for the merger and Gradio handlers."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+from safetensors.torch import load_file, save_file
+
+import anima_merger as merger
+import lora_tools as lt
+from amutil import check_outputs
+
+with patch.dict(sys.modules, {"gradio": SimpleNamespace(Error=ValueError)}):
+    import app
+
+
+class MergerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.out = self.root / "result.safetensors"
+        settings = patch.dict(app.SET, out_dir=tmp.name, lora_dir=tmp.name, models_dir=tmp.name)
+        settings.start()
+        self.addCleanup(settings.stop)
+
+    def test_existing_file_and_duplicate_plan(self):
+        with self.assertRaises(FileExistsError):
+            check_outputs([self.out, self.out])
+        self.out.write_bytes(b"original")
+        with self.assertRaises(FileExistsError):
+            merger.save_with_progress({"x": torch.zeros(1)}, str(self.out))
+        self.assertEqual(self.out.read_bytes(), b"original")
+
+    def test_nonfinite_and_roundtrip(self):
+        for x in [float("nan"), 1e6, -float("inf")]:
+            with self.assertRaises(ValueError):
+                merger.save_with_progress({"x": torch.tensor([x]).half()}, str(self.out))
+            self.assertFalse(self.out.exists())
+            self.assertFalse(list(self.root.glob("*.part")))
+        x = torch.eye(3).bfloat16()
+        merger.save_with_progress({"x": x}, str(self.out))
+        self.assertTrue(torch.equal(load_file(str(self.out))["x"], x))
+
+    def test_lora_shape(self):
+        path = self.root / "a.safetensors"
+        save_file({"a.lora_up.weight": torch.ones(2, 1),
+                   "a.lora_down.weight": torch.ones(1, 6)}, str(path))
+        f, groups, _, _ = lt.group_lora(str(path))
+        with self.assertRaises(ValueError):
+            lt.lora_delta(f, groups["a"], (3, 4))
+        self.assertEqual(lt.lora_delta(f, groups["a"], (2, 6, 1, 1))[0].shape, (2, 6, 1, 1))
+
+    def test_architecture(self):
+        keys = ["blocks.27.q_proj"]
+        with self.assertRaises(SystemExit):
+            lt.source_depth(keys, {})
+        self.assertEqual(lt.source_depth(keys, {"anima_blocks": "40"}), 40)
+        self.assertEqual(lt.source_depth(keys, {}, "40"), 40)
+        with self.assertRaises(SystemExit):
+            lt.source_depth(["blocks.39.q_proj"], {}, "28")
+
+    def test_bias_follows_weight(self):
+        base, adapter = self.root / "base.safetensors", self.root / "lora.safetensors"
+        weights = {f"blocks.{i}.q.weight": torch.zeros(2, 2) for i in range(40)}
+        weights.update({f"blocks.{i}.q.bias": torch.zeros(2) for i in range(40)})
+        save_file(weights, str(base))
+        save_file({"blocks.1.q.diff": torch.ones(2, 2),
+                   "blocks.1.q.diff_b": torch.ones(2)}, str(adapter))
+        lt.cmd_bake(SimpleNamespace(model=str(base), lora=[str(adapter) + ":2"], source_blocks="28",
+                                    deep="L01:*:0,L02:*:0.5", m_inserted=0.25, cap=0,
+                                    dry_run=False, out=str(self.out), save_dtype=None))
+        result = load_file(str(self.out))
+        for key in ("weight", "bias"):
+            self.assertTrue((result["blocks.1.q." + key] == 0).all())
+            self.assertTrue((result["blocks.2.q." + key] == 0.25).all())
+
+    def test_dora_conversion(self):
+        p = self.root / "adapter.safetensors"
+        save_file({"blocks.1.q.dora_scale": torch.ones(1, 2)}, str(p))
+        with self.assertRaises(SystemExit):
+            lt.convert_one(str(p), str(self.out), 40, 0.5, "28")
+        self.assertFalse(self.out.exists())
+
+    def test_conversion_collision_before_first_write(self):
+        paths = []
+        for name in ("left", "right"):
+            folder = self.root / name
+            folder.mkdir()
+            path = folder / "style.safetensors"
+            save_file({"blocks.1.q.diff": torch.ones(2, 2)}, str(path))
+            paths.append(str(path))
+        with self.assertRaises(FileExistsError):
+            lt.cmd_lora_convert(SimpleNamespace(lora=paths, to="40", source_blocks="28",
+                                                 suffix="", out=None, out_dir=str(self.root), m_inserted=0))
+        self.assertFalse(list(self.root.glob("*.safetensors")))
+
+    def test_recipe(self):
+        model = self.root / "base.safetensors"
+        model.touch()
+        step = "Style = extract tuned=base base=base"
+        with self.assertRaises(ValueError):
+            app.parse_recipe(step + "\nStyle = bake model=$Style lora=base")
+        used = set()
+        steps = app.parse_recipe(step + "\nFinal = bake model=base lora=$Style:0.7", used)
+        self.assertEqual(used, {"Style"})
+        self.assertIn(steps[0][2] + ":0.7", steps[1][1])
+
+    def test_recipe_roundtrip(self):
+        base = {f"blocks.{i}.q.weight": torch.eye(2) for i in range(40)}
+        tuned = dict(base)
+        tuned["blocks.27.q.weight"] = 3 * torch.eye(2)
+        save_file(base, str(self.root / "base.safetensors"))
+        save_file(tuned, str(self.root / "tuned.safetensors"))
+
+        def execute(jobs, after):
+            for args in jobs:
+                with patch.object(sys, "argv", ["merger", *args]), patch.object(merger, "safe_print_setup"):
+                    merger.main()
+            after(True, [])
+            return []
+
+        recipe = ("Style = extract tuned=tuned base=base rank=2 dtype=fp32 device=cpu\n"
+                  "Final = bake model=base lora=$Style:0.5")
+        with patch.object(app, "plain", side_effect=execute):
+            list(app.do_recipe(recipe, True))
+        self.assertFalse((self.root / "Style.safetensors").exists())
+        final = load_file(str(self.root / "Final.safetensors"))
+        torch.testing.assert_close(final["blocks.27.q.weight"], 2 * torch.eye(2))
+        torch.testing.assert_close(final["blocks.39.q.weight"], torch.eye(2))
+
+    def test_grid(self):
+        with patch.object(app, "plain", side_effect=lambda jobs: jobs):
+            jobs = list(app.do_bake("base", [["style", 1]], "", 0, 0, "x"*180, None, False, "0.5,1"))
+        self.assertEqual(len({j[j.index("--out")+1] for j in jobs}), 2)
+
+    def test_lock_before_first_yield(self):
+        first = app.run_jobs([["info"]])
+        try:
+            next(first)
+            self.assertTrue(app._lock.locked())
+            self.assertEqual(len(list(app.run_jobs([["info"]]))), 1)
+        finally:
+            first.close()
+        self.assertFalse(app._lock.locked())
+
+    def test_topk_ties(self):
+        x = torch.ones(4, 4)
+        self.assertEqual(merger.apply_mode(x*0, x, 1, "topk", 0.25).count_nonzero().item(), 4)
+
+    def test_density(self):
+        with patch.object(sys, "argv", ["merger", "merge", "--a", "a", "--b", "b", "--c", "c",
+                                        "--dry-run", "--density", "0"]), patch.object(merger, "safe_print_setup"):
+            with self.assertRaises(SystemExit) as exc:
+                merger.main()
+            self.assertEqual(exc.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
