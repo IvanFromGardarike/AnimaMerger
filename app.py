@@ -243,6 +243,7 @@ def _run_jobs(jobs, after):
                     log = log[-3000:]
                 yield "\n".join(log), pg, report
             proc.wait()
+            proc.stdout.close()
             _current["proc"] = None
             if _current["stop"]:
                 log.append("\n■ " + t("Остановлено пользователем.", "Stopped by the user."))
@@ -266,6 +267,8 @@ def _run_jobs(jobs, after):
         if p is not None and p.poll() is None:
             p.kill()
             p.wait()
+        if p is not None and p.stdout is not None:
+            p.stdout.close()
         _current["proc"] = None
 
 
@@ -316,6 +319,40 @@ def preset_args(preset, inserted, what="spec"):
 def do_info(model, out_pat, adaln_pat):
     need((model, t("модель", "model")))
     yield from plain([["info", "--model", model, *expert_args(out_pat, adaln_pat)]])
+
+
+def analysis_signature(a, b, c, target):
+    return [float(target)] + [[str(p), os.stat(p).st_size, os.stat(p).st_mtime_ns] for p in (a, b, c)]
+
+
+def preview_m(a, b, c, target):
+    need((a, "A"), (b, "B"), (c, "C"))
+    signature = analysis_signature(a, b, c, target)
+    job = ["merge", "--a", a, "--b", b, "--c", c, "--recommend", str(target)]
+    result = {}
+
+    def collect(ok, lines):
+        if ok:
+            for line in lines:
+                if line.startswith("@@AUTO "):
+                    result.update(json.loads(line[7:]))
+                    result["signature"] = signature
+
+    for output, progress, _ in run_jobs([job], collect):
+        clean = "\n".join(line for line in output.splitlines() if not line.startswith("@@AUTO "))
+        if not result:
+            yield None, "", [], clean, progress
+            continue
+        summary = t("Совпало в блоках: {matched}. Нет пары: {missing}. Разные формы: {mismatched}.",
+                    "Matched in blocks: {matched}. Missing: {missing}. Shape mismatch: {mismatched}.")
+        yield result, f"M = {result['m']:.7g} · " + summary.format(**result), result["rows"], clean, progress
+
+
+def apply_recommendation(result, a, b, c, target, per_block):
+    if not result or not all((a, b, c)) or result["signature"] != analysis_signature(a, b, c, target):
+        raise gr.Error(t("Сначала рассчитай M для текущих моделей и цели.",
+                         "Calculate M for the current inputs and target first."))
+    return f"{result['m']:.10g}", result["block_m"] if per_block else "", "add", None, 0, ""
 
 
 def do_merge(a, b, c, ms, m_adaln, m_nonblock, block_m, name, dtype, dry, out_pat, adaln_pat, deep,
@@ -442,10 +479,12 @@ def do_bake(model, rows, deep, cap, m_ins, name, dtype, dry, grid, source="auto"
     yield from plain(jobs)
 
 
-def do_extract(tuned, base, rank, rank_adaln, deep, nonblock, clamp, device, name, dtype, dry):
+def do_extract(tuned, base, rank, rank_adaln, deep, nonblock, clamp, device, name, dtype, dry, energy=0):
     need((tuned, t("модель со стилем", "model with the style")), (base, t("база", "base")))
     args = ["extract", "--tuned", tuned, "--base", base, "--rank", str(int(rank)), "--device", device,
             "--save-dtype", dtype if dtype in ("bf16", "fp16", "fp32") else "bf16"]
+    if energy:
+        args += ["--energy", str(float(energy) / 100)]
     if rank_adaln:
         args += ["--rank-adaln", str(int(rank_adaln))]
     if deep and deep.strip():
@@ -460,7 +499,7 @@ def do_extract(tuned, base, rank, rank_adaln, deep, nonblock, clamp, device, nam
         folder = Path(SET.get("lora_dir") or "") if SET.get("lora_dir") else None
         if folder:
             folder.mkdir(parents=True, exist_ok=True)
-        args += ["--out", out_path((name or "").strip() or f"{stem(tuned)}-minus-{stem(base)}_r{int(rank)}",
+        args += ["--out", out_path((name or "").strip() or (f"{stem(tuned)}-minus-{stem(base)}_r{int(rank)}" + (f"_e{energy:g}" if energy else "")),
                                    "", folder)]
     yield from plain([args])
 
@@ -818,6 +857,9 @@ def source_selector():
 
 
 def build():
+    copy_options = ({"buttons": ["copy"]} if "buttons" in _inspect.signature(gr.Textbox).parameters
+                    else {"show_copy_button": True})
+    columns = "column_count" if "column_count" in _inspect.signature(gr.Dataframe).parameters else "col_count"
     with gr.Blocks(title="Anima Merger", **({} if STYLE_AT_LAUNCH else {"css": CSS, "theme": gr.themes.Soft()})) as ui:
         with gr.Row():
             gr.Markdown(f"## Anima Merger {VERSION} — " + t("мердж, LoRA, перенос 2B ↔ 2.9B, анализ",
@@ -890,6 +932,20 @@ def build():
                     m_dens = gr.Slider(0.02, 1, value=0.2, step=0.01, label=t("topk/dare: доля дельты", "topk/dare: delta share"),
                                        info=t("0.1–0.3 — обычно", "0.1–0.3 is typical"))
                     m_seed = gr.Number(label=t("dare: сид", "dare: seed"), value=0, precision=0)
+                with gr.Accordion(t("Auto M · анализ блоков", "Auto M · block analysis"), open=False):
+                    gr.Markdown(t("Оценка для Add по нормам весов. M ограничен единицей. Применение сбросит deep и отдельный M для adaLN, вне блоков установит M = 0.",
+                                  "Add estimate from weight norms, capped at 1. Applying clears deep and the adaLN override, and sets non-block M to zero."))
+                    auto_state = gr.State(None)
+                    with gr.Row():
+                        auto_target = gr.Slider(0.1, 10, value=1, step=0.1,
+                                                label=t("Целевое изменение блока, %", "Target block change, %"))
+                        auto_go = gr.Button(t("Рассчитать M", "Calculate M"))
+                    auto_summary = gr.Textbox(label=t("Рекомендация", "Recommendation"), interactive=False)
+                    auto_table = gr.Dataframe(headers=[t("Блок", "Block"), "‖B−C‖ / ‖A‖, %", "M"],
+                                              datatype=["number"] * 3, interactive=False)
+                    with gr.Row():
+                        auto_blocks = gr.Checkbox(value=True, label=t("По блокам", "Per block"))
+                        auto_apply = gr.Button(t("Применить к Add", "Apply to Add"))
                 with gr.Accordion(t("Дополнительные множители", "More multipliers"), open=False):
                     with gr.Row():
                         m_adaln = gr.Number(label=t("M для adaLN (пусто = как M, 0 = оставить от A)",
@@ -922,7 +978,7 @@ def build():
                 b_rows = gr.Dataframe(headers=[t("LoRA (путь или имя в папке LoRA)", "LoRA (path or name in the LoRA folder)"),
                                                t("Сила", "Strength")],
                                       datatype=["str", "number"], value=[["", 1.0]],
-                                      col_count=(2, "fixed"), interactive=True, label=t("Список LoRA", "LoRA list"))
+                                      **{columns: (2, "fixed")}, interactive=True, label=t("Список LoRA", "LoRA list"))
                 b_source = source_selector()
                 with gr.Row():
                     b_cap = gr.Slider(0, 0.3, value=0, step=0.01, label=t("Ограничитель изменения слоя", "Layer change limiter"),
@@ -964,6 +1020,10 @@ def build():
                                        info=t("16–32 стиль, 64–128 если разница большая", "16–32 for a style, 64–128 for a big difference"))
                     x_ra = gr.Number(label=t("Ранг для adaLN (0 = как общий)", "adaLN rank (0 = same)"), value=0, precision=0)
                     x_dev = gr.Radio(["auto", "cuda", "cpu"], value="auto", label=t("Устройство", "Device"))
+                x_energy = gr.Slider(0, 100, step=1, value=0,
+                                     label=t("Адаптивный ранг · энергия SVD, %", "Adaptive rank · SVD energy, %"),
+                                     info=t("0 — фиксированный ранг. Иначе ранг выше задаёт предел. Оценка до обрезки.",
+                                            "0 keeps fixed rank. Otherwise the ranks above are limits. Measured before clipping."))
                 x_deep = gr.Textbox(label=t("Какие блоки/слои брать", "Which blocks/layers to take"), placeholder="1, L00-L03:*:0",
                                     info=t("Пусто = все блоки. 0 у правила = не включать эти слои в LoRA",
                                            "Empty = all blocks. 0 in a rule = leave those layers out"))
@@ -997,7 +1057,7 @@ def build():
                 j_rows = gr.Dataframe(headers=[t("LoRA (путь или имя в папке LoRA)", "LoRA (path or name in the LoRA folder)"),
                                                t("Сила", "Strength")],
                                       datatype=["str", "number"], value=[["", 0.5]],
-                                      col_count=(2, "fixed"), interactive=True, label=t("Список LoRA", "LoRA list"))
+                                      **{columns: (2, "fixed")}, interactive=True, label=t("Список LoRA", "LoRA list"))
                 j_source = source_selector()
                 j_deep = gr.Textbox(label=t("Множители по блокам и слоям (для всех LoRA)", "Multipliers per block and layer (all LoRAs)"),
                                     placeholder="1, L00-L13:*:0.5, adapter:*:0", info=DEEP_INFO)
@@ -1254,7 +1314,7 @@ def build():
             stop_btn = gr.Button(t("■ Стоп", "■ Stop"), variant="stop", size="sm", scale=0)
             prog = gr.HTML()
         log = gr.Textbox(label=t("Лог", "Log"), lines=22, max_lines=40, autoscroll=True, elem_id="log",
-                         show_copy_button=True)
+                         **copy_options)
 
         # --- events
         def refresh_all(mdir, ldir, odir):
@@ -1280,11 +1340,15 @@ def build():
 
         LP = [log, prog]
         LR = [log, prog, rep_html, rep_file]
+        auto_inputs = [mA, mB, mC, auto_target]
+        auto_go.click(preview_m, auto_inputs, [auto_state, auto_summary, auto_table, log, prog])
+        auto_apply.click(apply_recommendation, [auto_state, *auto_inputs, auto_blocks],
+                         [m_ms, m_blk, m_mode, m_adaln, m_nonb, m_deep])
         m_go.click(do_merge, [mA, mB, mC, m_ms, m_adaln, m_nonb, m_blk, m_name, m_dtype, m_dry,
                               e_out, e_adaln, m_deep, m_mode, m_dens, m_seed], LP)
         b_add.click(add_lora_row, [b_rows, b_pick, b_str], b_rows)
         b_go.click(do_bake, [bM, b_rows, b_deep, b_cap, b_mins, b_name, b_dtype, b_dry, b_grid, b_source], LP)
-        x_go.click(do_extract, [xT, xB, x_rank, x_ra, x_deep, x_nonb, x_clamp, x_dev, x_name, x_dtype, x_dry], LP
+        x_go.click(do_extract, [xT, xB, x_rank, x_ra, x_deep, x_nonb, x_clamp, x_dev, x_name, x_dtype, x_dry, x_energy], LP
                    ).then(lambda d: gr.update(choices=scan_files(d)), lora_dir, b_pick)
         j_add.click(add_lora_row, [j_rows, j_pick, j_str], j_rows)
         j_go.click(do_lora_merge, [j_rows, j_deep, j_mode, j_rank, j_dev, j_name, j_dtype, j_dry, j_source], LP

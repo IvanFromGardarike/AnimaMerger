@@ -132,6 +132,67 @@ class MergerTests(unittest.TestCase):
         torch.testing.assert_close(final["blocks.27.q.weight"], 2 * torch.eye(2))
         torch.testing.assert_close(final["blocks.39.q.weight"], torch.eye(2))
 
+    def test_auto_and_streaming_merge(self):
+        files = [self.root / (name + ".safetensors") for name in "abc"]
+        for file, values in zip(files, [(10., 10.), (2., 4.), (1., 2.)]):
+            save_file({f"blocks.{i}.q.weight": torch.full((2, 2), v)
+                       for i, v in enumerate(values)}, str(file))
+        paths = list(map(str, files))
+        state, _, rows, _, _ = list(app.preview_m(*paths, 1))[-1]
+        self.assertAlmostEqual(state["m"], 1 / 15)
+        self.assertEqual(rows, [[0, 10., 0.1], [1, 20., 0.05]])
+        with self.assertRaises(ValueError):
+            app.apply_recommendation(state, *paths, 2, True)
+        m, blocks, *_ = app.apply_recommendation(state, *paths, 1, True)
+        argv = ["merger", "merge", "--a", paths[0], "--b", paths[1], "--c", paths[2],
+                "--out", str(self.out), "--m", m, "--block-m", blocks, "--save-dtype", "fp32"]
+        with patch.object(sys, "argv", argv), patch.object(merger, "safe_print_setup"):
+            merger.main()
+        for value in load_file(str(self.out)).values():
+            torch.testing.assert_close(value, torch.full((2, 2), 10.1))
+
+    def test_adaptive_rank(self):
+        singular = torch.tensor([4., 3., 0.])
+        self.assertEqual(lt.energy_rank(singular, 25., 3, 0.6), 1)
+        self.assertEqual(lt.energy_rank(singular, 25., 3, 0.95), 2)
+        self.assertEqual(lt.energy_rank(singular, 25., 1, 0.95), 1)
+        base, tuned = self.root / "base.safetensors", self.root / "tuned.safetensors"
+        save_file({"blocks.0.q.weight": torch.eye(2)}, str(base))
+        save_file({"blocks.0.q.weight": torch.diag(torch.tensor([5., 4.]))}, str(tuned))
+        argv = ["merger", "extract", "--base", str(base), "--tuned", str(tuned),
+                "--out", str(self.out), "--rank", "2", "--energy", "0.6", "--device", "cpu"]
+        with patch.object(sys, "argv", argv), patch.object(merger, "safe_print_setup"):
+            merger.main()
+        result = load_file(str(self.out))
+        self.assertEqual(result["diffusion_model.blocks.0.q.lora_down.weight"].shape, (1, 2))
+
+    def test_late_stream_failure(self):
+        specs = {k: torch.empty(1, device="meta") for k in ("a", "b")}
+        def read(k):
+            return torch.tensor([1. if k == "a" else float("inf")])
+        with self.assertRaises(ValueError):
+            merger.save_with_progress(specs, str(self.out), read_tensor=read)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(list(self.root.glob("*.part")))
+
+    def test_disk_preflight(self):
+        with patch.object(merger.shutil, "disk_usage", return_value=SimpleNamespace(free=1)):
+            with self.assertRaises(OSError):
+                merger.save_with_progress({"x": torch.zeros(1)}, str(self.out))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_streamed_adapter_sum(self):
+        key = "blocks.0.q.weight"
+        base = self.root / "base.safetensors"
+        save_file({key: torch.eye(2)}, str(base))
+        adapter = self.root / "adapter.safetensors"
+        save_file({"blocks.0.q.diff": torch.ones(2, 2)}, str(adapter))
+        lt.cmd_bake(SimpleNamespace(model=str(base), lora=[str(adapter) + ":1", str(adapter) + ":-0.25"],
+                                    source_blocks="28", deep="", m_inserted=0, cap=0,
+                                    dry_run=False, out=str(self.out), save_dtype="fp16"))
+        weights = load_file(str(self.out))
+        torch.testing.assert_close(weights[key], (torch.eye(2) + 0.75).half())
+
     def test_grid(self):
         with patch.object(app, "plain", side_effect=lambda jobs: jobs):
             jobs = list(app.do_bake("base", [["style", 1]], "", 0, 0, "x"*180, None, False, "0.5,1"))
