@@ -282,6 +282,38 @@ class MergerTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             merger.recommend_merge(None, None, 1, "normdir")
 
+    def test_auto_session_reuses_full_precision_measurements(self):
+        paths = self.merge_inputs()[2::2]
+        state = list(app.preview_m(*paths, 1))[-1][0]
+        with patch.object(app, "run_jobs", side_effect=AssertionError("cache miss")):
+            cached = list(app.preview_m(*paths, 2, previous=state))[-1][0]
+        self.assertAlmostEqual(cached["m"], state["m"] * 2)
+        self.assertEqual(cached["signature"][0], 2)
+        self.assertEqual(state["signature"][0], 1)
+        with patch.object(app, "run_jobs", return_value=[]) as jobs:
+            list(app.preview_m(*paths, 1, mode="ties", previous=state))
+            Path(paths[0]).touch()
+            list(app.preview_m(*paths, 1, previous=state))
+            self.assertEqual(jobs.call_count, 2)
+
+    def test_estimate_grid_without_loading_weights(self):
+        other = self.root / "other.safetensors"
+        args = self.merge_inputs() + ["--grid", "1", str(self.out), "--grid", ".5", str(other)]
+        with patch.object(merger.Model, "get", side_effect=AssertionError("loaded weights")), \
+                patch.object(merger, "check_capacity", wraps=merger.check_capacity) as check:
+            self.cli(args + ["--estimate"])
+        self.assertFalse(self.out.exists() or other.exists())
+        sizes = check.call_args.args[1]
+        self.cli(args)
+        self.assertEqual(sizes, [self.out.stat().st_size, other.stat().st_size])
+
+    def test_workspace_is_per_tensor_not_per_variant(self):
+        specs = {"x": torch.empty(64, 32, dtype=torch.float16, device="meta")}
+        ram, payload = merger.resource_estimate(specs, "add", 1)
+        self.assertEqual(payload, 4096)
+        self.assertEqual(merger.resource_estimate(specs, "add", 4), (ram, 4 * payload))
+        self.assertGreater(merger.resource_estimate(specs, "ties", 1)[0], ram)
+
     def test_grid_matches_individual_merges(self):
         common = self.merge_inputs() + ["--seed", "123", "--deep", "L01:*:{M}, L02:*:0.6"]
         for mode in merger.MODES:
