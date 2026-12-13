@@ -232,6 +232,56 @@ class MergerTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.cli(args + ["--svd-rank", "0", "--out", str(self.root / "invalid")])
 
+    def test_auto_modes_match_saved_weights(self):
+        import json
+        inputs = self.merge_inputs()
+        original = load_file(inputs[2])
+        for mode in ("ties", "dare_ties", "svd_delta", "topk", "dare", "ortho", "ortho_delta"):
+            with self.subTest(mode=mode):
+                args = inputs + ["--mode", mode, "--seed", "42"]
+                with patch.object(merger, "log") as log:
+                    self.cli(args + ["--recommend", "1", "--svd-rank", "2"])
+                result = next(json.loads(call.args[0][7:]) for call in log.call_args_list
+                              if str(call.args[0]).startswith("@@AUTO "))
+                self.assertEqual(result["mode"], mode)
+                if mode == "svd_delta":
+                    self.assertLessEqual(result["svd_rank"], 2)
+                    args += ["--svd-rank", str(result["svd_rank"])]
+                elif mode in ("ties", "dare_ties", "topk", "dare"):
+                    args += ["--density", str(result["density"])]
+                out = str(self.root / (mode + ".safetensors"))
+                self.cli(args + ["--m", str(result["m"]), "--block-m", result["block_m"],
+                                 "--out", out, "--save-dtype", "fp32"])
+                for key, value in load_file(out).items():
+                    ratio = (value - original[key]).norm() / original[key].norm()
+                    self.assertAlmostEqual(float(ratio), .01, places=5)
+
+    def test_auto_ui_keeps_mode_and_checks_seed(self):
+        paths = self.merge_inputs()[2::2]
+        state = list(app.preview_m(*paths, 1, "dare_ties", 123, 32))[-1][0]
+        applied = app.apply_recommendation(state, *paths, 1, True, "dare_ties", 123, 32)
+        self.assertEqual(applied[2], "dare_ties")
+        self.assertEqual(applied[-2], state["density"])
+        with self.assertRaises(ValueError):
+            app.apply_recommendation(state, *paths, 1, True, "dare_ties", 124, 32)
+
+    def test_dare_zero_block_keeps_later_masks(self):
+        args = self.merge_inputs() + ["--mode", "dare", "--seed", "27", "--density", ".5", "--m", "1"]
+        other = str(self.root / "skipped.safetensors")
+        self.cli(args + ["--out", str(self.out)])
+        self.cli(args + ["--out", other, "--block-m", "0:0"])
+        key = "blocks.1.q.weight"
+        torch.testing.assert_close(load_file(str(self.out))[key], load_file(other)[key])
+
+    def test_auto_rank_one_and_nonlinear_guard(self):
+        paths = self.merge_inputs()[2::2]
+        for path, value in zip(paths, [1., 3., 1.]):
+            save_file({"blocks.0.q.weight": torch.full((8, 8), value)}, path)
+        state = list(app.preview_m(*paths, 1, "svd_delta"))[-1][0]
+        self.assertEqual(state["svd_rank"], 1)
+        with self.assertRaises(SystemExit):
+            merger.recommend_merge(None, None, 1, "normdir")
+
     def test_grid_matches_individual_merges(self):
         common = self.merge_inputs() + ["--seed", "123", "--deep", "L01:*:{M}, L02:*:0.6"]
         for mode in merger.MODES:

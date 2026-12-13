@@ -325,10 +325,11 @@ def analysis_signature(a, b, c, target):
     return [float(target)] + [[str(p), os.stat(p).st_size, os.stat(p).st_mtime_ns] for p in (a, b, c)]
 
 
-def preview_m(a, b, c, target):
+def preview_m(a, b, c, target, mode='add', seed=0, rank=64):
     need((a, "A"), (b, "B"), (c, "C"))
-    signature = analysis_signature(a, b, c, target)
-    job = ["merge", "--a", a, "--b", b, "--c", c, "--recommend", str(target)]
+    signature = analysis_signature(a, b, c, target) + [mode, int(seed or 0), int(rank)]
+    job = ["merge", "--a", a, "--b", b, "--c", c, "--recommend", str(target),
+           "--mode", mode, "--seed", str(int(seed or 0)), "--svd-rank", str(int(rank))]
     result = {}
 
     def collect(ok, lines):
@@ -345,14 +346,18 @@ def preview_m(a, b, c, target):
             continue
         summary = t("Совпало в блоках: {matched}. Нет пары: {missing}. Разные формы: {mismatched}.",
                     "Matched in blocks: {matched}. Missing: {missing}. Shape mismatch: {mismatched}.")
-        yield result, f"M = {result['m']:.7g} · " + summary.format(**result), result["rows"], clean, progress
+        params = [mode, f"M = {result['m']:.7g}"]
+        params.extend(f"{k} = {result[k]}" for k in ("density", "svd_rank", "samples") if k in result)
+        yield result, " · ".join(params + [summary.format(**result)]), result["rows"], clean, progress
 
 
-def apply_recommendation(result, a, b, c, target, per_block):
-    if not result or not all((a, b, c)) or result["signature"] != analysis_signature(a, b, c, target):
+def apply_recommendation(result, a, b, c, target, per_block, mode="add", seed=0, rank=64, density=.2):
+    if not result or not all((a, b, c)) or (result["signature"] != analysis_signature(a, b, c, target)
+            + [mode, int(seed or 0), int(rank)]):
         raise gr.Error(t("Сначала рассчитай M для текущих моделей и цели.",
                          "Calculate M for the current inputs and target first."))
-    return f"{result['m']:.10g}", result["block_m"] if per_block else "", "add", None, 0, ""
+    return (f"{result['m']:.10g}", result["block_m"] if per_block else "", mode, None, 0, "",
+            result.get("density", density), result.get("svd_rank", rank))
 
 
 def do_merge(a, b, c, ms, m_adaln, m_nonblock, block_m, name, dtype, dry, out_pat, adaln_pat, deep,
@@ -1107,19 +1112,19 @@ def build():
                 gr.Markdown(t("**TIES / DARE-TIES** требуют общей базы C. Для матриц M=1 даёт согласованный результат, M=0 сохраняет A.",
                               "**TIES / DARE-TIES** require a shared base C. For matrices M=1 gives consensus, M=0 keeps A."))
                 with gr.Accordion(t("Auto M · анализ блоков", "Auto M · block analysis"), open=False):
-                    gr.Markdown(t("Оценка для Add по нормам весов. M ограничен единицей. Применение сбросит deep и отдельный M для adaLN, вне блоков установит M = 0.",
-                                  "Add estimate from weight norms, capped at 1. Applying clears deep and the adaLN override, and sets non-block M to zero."))
+                    gr.Markdown(t("Выбери режим выше (кроме normdir). Плотность подбирается автоматически, ранг SVD задаёт верхнюю границу. M ограничен единицей. Применение сбросит deep и отдельный M для adaLN, вне блоков установит M = 0.",
+                                  "Choose a mode above (except normdir). Density is automatic, SVD rank is a ceiling. M is capped at 1. Applying clears deep and the adaLN override, and sets non-block M to zero."))
                     auto_state = gr.State(None)
                     with gr.Row():
                         auto_target = gr.Slider(0.1, 10, value=1, step=0.1,
                                                 label=t("Целевое изменение блока, %", "Target block change, %"))
                         auto_go = gr.Button(t("Рассчитать M", "Calculate M"))
                     auto_summary = gr.Textbox(label=t("Рекомендация", "Recommendation"), interactive=False)
-                    auto_table = gr.Dataframe(headers=[t("Блок", "Block"), "‖B−C‖ / ‖A‖, %", "M"],
+                    auto_table = gr.Dataframe(headers=[t("Блок", "Block"), "‖Δ(M=1)‖ / ‖A‖, %", "M"],
                                               datatype=["number"] * 3, interactive=False)
                     with gr.Row():
                         auto_blocks = gr.Checkbox(value=True, label=t("По блокам", "Per block"))
-                        auto_apply = gr.Button(t("Применить к Add", "Apply to Add"))
+                        auto_apply = gr.Button(t("Применить параметры", "Apply parameters"))
                 with gr.Accordion(t("Дополнительные множители", "More multipliers"), open=False):
                     with gr.Row():
                         m_adaln = gr.Number(label=t("M для adaLN (пусто = как M, 0 = оставить от A)",
@@ -1539,10 +1544,10 @@ def build():
         parent_go.click(preview_parent, parent_inputs,
                         [parent_state, parent_summary, parent_table, parent_pick, log, prog])
         parent_apply.click(apply_parent, [parent_state, parent_pick, *parent_inputs], mC)
-        auto_inputs = [mA, mB, mC, auto_target]
+        auto_inputs = [mA, mB, mC, auto_target, m_mode, m_seed, m_rank]
         auto_go.click(preview_m, auto_inputs, [auto_state, auto_summary, auto_table, log, prog])
-        auto_apply.click(apply_recommendation, [auto_state, *auto_inputs, auto_blocks],
-                         [m_ms, m_blk, m_mode, m_adaln, m_nonb, m_deep])
+        auto_apply.click(apply_recommendation, [auto_state, *auto_inputs[:4], auto_blocks, m_mode, m_seed, m_rank, m_dens],
+                         [m_ms, m_blk, m_mode, m_adaln, m_nonb, m_deep, m_dens, m_rank])
         merge_inputs = [mA, mB, mC, m_ms, m_adaln, m_nonb, m_blk, m_name, m_dtype, m_dry,
                         e_out, e_adaln, m_deep, m_mode, m_dens, m_seed, m_rank]
         m_go.click(do_merge, merge_inputs, LP)
