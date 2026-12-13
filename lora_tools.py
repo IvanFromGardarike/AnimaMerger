@@ -2,15 +2,18 @@
 """Baking LoRA/LyCORIS into an Anima model, extracting a LoRA from two models,
 and converting LoRA files between 2B (28 blocks) and 2.9B (40 blocks)."""
 import json
+import math
+from amutil import check_outputs, lineage_metadata
 import os
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 from safetensors import safe_open
 
 from amutil import t, log, Progress, pick_device
-from anima_merger import (save_with_progress, Model, DTYPES, OFFICIAL_INSERTED, OFFICIAL_SMALL_TO_LARGE,
+from anima_merger import (output_specs, save_with_progress, Model, DTYPES, OFFICIAL_INSERTED, OFFICIAL_SMALL_TO_LARGE,
                           parse_deep, rule_value, adapter_value, warn_rule_overlap, save, cast)
 
 # Key endings of LoRA types -> (role)
@@ -117,7 +120,15 @@ def lora_delta(f, g, shape=None, device="cpu", base=None):
     DoRA needs the model weight (base); without it the delta is approximate (kind "dora~")."""
     T = lambda r: f.get_tensor(g[r]).to(device).float()
     alpha = float(f.get_tensor(g["alpha"]).float()) if "alpha" in g else None
-    rs = (lambda d: d.reshape(shape)) if shape is not None else (lambda d: d)
+    def rs(d):
+        if shape is None or tuple(d.shape) == tuple(shape):
+            return d
+        # A flattened kernel may be restored only with its output axis intact.
+        if len(shape) > 2 and d.ndim == 2 and tuple(d.shape) == (shape[0], math.prod(shape[1:])):
+            return d.reshape(shape)
+        if len(shape) == 2 and tuple(d.shape[:2]) == tuple(shape) and all(x == 1 for x in d.shape[2:]):
+            return d.reshape(shape)
+        raise ValueError(f"Incompatible adapter: {tuple(d.shape)} -> {tuple(shape)}")
 
     if "up" in g and "down" in g:
         up, down = T("up"), T("down")
@@ -130,7 +141,7 @@ def lora_delta(f, g, shape=None, device="cpu", base=None):
         if "dora" in g:
             if base is None:
                 return rs(d), "dora~"
-            return rs(dora_apply(base.to(device), d, T("dora"))), "dora"
+            return dora_apply(base.to(device), rs(d), T("dora")), "dora"
         return rs(d), "lora"
 
     if "h1a" in g:
@@ -187,7 +198,60 @@ def lora_block_count(names):
     return nb
 
 
+def source_depth(names, metadata, source="auto"):
+    ids = {int(m[1]) for name in names if "llm_adapter" not in name
+           and (m := BLOCK_IN_NAME.search(name))}
+    if not ids:
+        return 0
+    declared = metadata.get("anima_blocks")
+    if source != "auto":
+        depth = int(source)
+    elif declared in ("28", "40"):
+        depth = int(declared)
+    elif max(ids) >= 28:
+        depth = 40
+    elif ids == set(range(28)):
+        log(t("Авто: блоки 0–27 приняты за 2B. Для частичной LoRA 2.9B укажи --source-blocks 40.",
+              "Auto: treating blocks 0–27 as 2B. For a partial 2.9B adapter set --source-blocks 40."))
+        depth = 28
+    else:
+        raise SystemExit(t("Неполная LoRA: укажи исходную архитектуру (--source-blocks 28 или 40).",
+                           "Partial adapter: specify --source-blocks 28 or 40."))
+    if max(ids) >= depth:
+        raise SystemExit(f"Block {max(ids)} outside {depth}-block architecture")
+    return depth
+
+
+class BakeEntry(NamedTuple):
+    file: object
+    group: dict
+    module: str
+    factor: float
+    bias: bool
+    adapter: int
+
+
+def adapter_part(x, entry):
+    src, group, module, _, bias, _ = entry
+    try:
+        if bias:
+            part = src.get_tensor(group["diff_b"]).float()
+        else:
+            part, _ = lora_delta(src, group, tuple(x.shape), base=x)
+        if part is None or part.shape != x.shape:
+            raise ValueError(f"Expected shape {tuple(x.shape)}")
+        return part
+    except Exception as exc:
+        raise SystemExit(f"{module}: {exc}") from exc
+
+
 def cmd_bake(args):
+    balance = getattr(args, "balance", None)
+    if balance is not None:
+        from lora_balance import analyze, parse_priorities
+        priorities = parse_priorities(args.priorities, len(args.lora))
+    adapters = []
+    lineage_inputs = []
     M = Model(args.model, "model")
     M.describe()
     idx = TargetIndex(M)
@@ -203,15 +267,19 @@ def cmd_bake(args):
             return gen_factor
         return rule_value(deep, int(m.group(1)), m.group(2), gen_factor)
 
-    deltas = {}  # model key -> accumulated delta (float32)
-    for spec in args.lora:
+    plan = {}  # destination -> lazy references, never full-model FP32 deltas
+    for index, spec in enumerate(args.lora):
         path, _, strength = spec.rpartition(":")
         try:
             strength = float(strength)
         except ValueError:
             path, strength = spec, 1.0
+        adapters.append((path, strength))
         f, groups, unknown, md = group_lora(path)
-        lblocks = lora_block_count(groups)
+        lineage_inputs.append((f"LoRA {index + 1}", path, md))
+        if not math.isfinite(strength):
+            raise SystemExit("Non-finite LoRA strength")
+        lblocks = source_depth(groups, md, args.source_blocks)
         log(t(f"\n[LoRA] {path}  сила {strength:g}  модулей: {len(groups)}  блоков в LoRA: ~{lblocks}",
               f"\n[LoRA] {path}  strength {strength:g}  modules: {len(groups)}  blocks in LoRA: ~{lblocks}"))
         if lblocks and lblocks != M.num_blocks and (lblocks, M.num_blocks) in ((28, 40), (40, 28)):
@@ -246,29 +314,21 @@ def cmd_bake(args):
                     missed.append(name)
                 continue
             for k, coef in targets:
-                shape = M.shape(k)
-                try:
-                    d, kind = lora_delta(f, g, shape, base=(M.get(k) if "dora" in g else None))
-                except Exception as e:
-                    bad += 1
-                    log(t(f"  пропуск {name}: {e}", f"  skipped {name}: {e}"))
-                    break
-                if d is None:
+                kind = next((role for role in ("dora", "up", "h1a", "k1", "k1a", "diff") if role in g), None)
+                if kind is None:
                     bad += 1
                     break
+                kind = {"up": "lora", "h1a": "loha", "k1": "lokr", "k1a": "lokr", "diff": "full"}.get(kind, kind)
                 kinds[kind] = kinds.get(kind, 0) + 1
                 fac = strength * coef * rule_factor(k)
                 if fac == 0:
                     continue
-                d = d * fac
-                deltas[k] = d if k not in deltas else deltas[k] + d
+                plan.setdefault(k, []).append(BakeEntry(f, g, name, fac, False, index))
                 ok += 1
-            if "diff_b" in g:
-                kb = idx.resolve(name)
-                if kb and kb[:-7] + ".bias" in M.keys:
-                    bk = kb[:-7] + ".bias"
-                    db = f.get_tensor(g["diff_b"]).float() * strength
-                    deltas[bk] = db if bk not in deltas else deltas[bk] + db
+                if "diff_b" in g:
+                    bk = k.removesuffix(".weight") + ".bias"
+                    if bk in M.keys:
+                        plan.setdefault(bk, []).append(BakeEntry(f, g, name, fac, True, index))
         log(t(f"  легло на модель: {ok}   типы: {kinds or '-'}", f"  applied to the model: {ok}   types: {kinds or '-'}"))
         if te:
             log(t(f"  слоёв текстового энкодера: {te} — пропущены (в чекпоинте Anima его нет, LoRA на TE подключай отдельно)",
@@ -282,28 +342,49 @@ def cmd_bake(args):
             log(t("  ВНИМАНИЕ: ни один слой не подошёл. LoRA от другой архитектуры (SDXL/Flux/…)?",
                   "  WARNING: no layer matched. A LoRA for another architecture (SDXL/Flux/…)?"))
 
-    if not deltas:
+    if not plan:
         raise SystemExit(t("Нечего вшивать.", "Nothing to bake."))
 
-    out = {}
+    if balance is not None:
+        result = analyze(M, plan, adapters, balance, priorities, args.cap, adapter_part)
+        log(t("Суммарное изменение до / после: ", "Combined change before / after: ")
+            + f"{result['before_pct']:.4f}% → {result['after_pct']:.4f}%")
+        for number, filename, hits, old, contribution, new in result["rows"]:
+            log(f"#{number} {filename} · {hits} tensors · {contribution:g}% · {old:g} → {new:g}")
+        log("@@BALANCE " + json.dumps(result, ensure_ascii=False, allow_nan=False))
+        return
+
     capped = 0
     rels = []
-    prog = Progress(len(M.keys), t("Вшивание", "Baking"))
-    for k in M.keys:
-        prog.step()
+    def baked_tensor(k):
+        nonlocal capped
         x = M.get(k)
-        if k in deltas:
+        if k in plan:
             w = x.float()
-            d = deltas[k]
+            d = None
+            for entry in plan[k]:
+                part = adapter_part(x, entry)
+                factor = entry.factor
+                d = part * factor if d is None else d.add_(part, alpha=factor)
             rel = float(d.norm() / (w.norm() + 1e-12))
             if args.cap and rel > args.cap:
                 d = d * (args.cap / rel)
                 capped += 1
                 rel = args.cap
             rels.append(rel)
-            out[k] = cast(w + d, x, args.save_dtype)
-        else:
-            out[k] = cast(x, x, args.save_dtype)
+            return cast(w + d, x, args.save_dtype)
+        return cast(x, x, args.save_dtype)
+
+    if args.dry_run:
+        prog = Progress(len(M.keys), t("Вшивание", "Baking"))
+        for key in M.keys:
+            baked_tensor(key)
+            prog.step()
+    else:
+        info = {"mode": "bake", "model": args.model, "loras": args.lora, "deep": args.deep,
+                "cap": args.cap, "m_inserted": args.m_inserted, "source_blocks": args.source_blocks}
+        save(output_specs(M, M.keys, args.save_dtype), args.out, M.metadata, info, read_tensor=baked_tensor,
+             sources=[("model", args.model, M.metadata), *lineage_inputs])
     rels.sort()
     log(t(f"\nИзменено тензоров: {len(rels)}. Относительное изменение весов: "
           f"медиана {rels[len(rels) // 2]:.4f}, максимум {rels[-1]:.4f}",
@@ -317,11 +398,22 @@ def cmd_bake(args):
     if args.dry_run:
         log(t("dry-run: файл не сохранён.", "dry-run: nothing saved."))
         return
-    save(out, args.out, M.metadata, {"mode": "bake", "model": args.model, "loras": args.lora,
-                                     "deep": args.deep, "cap": args.cap, "m_inserted": args.m_inserted})
+
+
+def energy_rank(singular, total, cap, target):
+    """Smallest available rank meeting a fraction of the full delta energy."""
+    cumulative = singular[:cap].double().square().cumsum(0)
+    index = torch.searchsorted(cumulative, total * target).item()
+    return min(cap, index + 1)
 
 
 def cmd_extract(args):
+    energy = getattr(args, "energy", None)
+    if energy is not None and not 0 < energy <= 1:
+        raise SystemExit("0 < energy <= 1")
+    if args.rank < 1 or args.rank_adaln < 0:
+        raise SystemExit("rank >= 1, rank-adaln >= 0")
+    ranks = []
     T = Model(args.tuned, "tuned")
     B = Model(args.base, "base")
     T.describe()
@@ -373,6 +465,9 @@ def cmd_extract(args):
             Vh = V.T
         except Exception:
             U, S, Vh = torch.linalg.svd(d.cpu(), full_matrices=False)
+        if energy is not None:
+            r = energy_rank(S, total, r, energy)
+        ranks.append(r)
         kept_energy.append(min(1.0, float((S[:r] ** 2).sum()) / max(total, 1e-20)))
         U, S, Vh = U[:, :r], S[:r], Vh[:r]
         sq = S.sqrt()
@@ -393,6 +488,10 @@ def cmd_extract(args):
         n += 1
     if not out:
         raise SystemExit(t("Модели почти одинаковые — нечего извлекать.", "The models are almost identical — nothing to extract."))
+    if energy is not None:
+        misses = sum(x + 1e-6 < energy for x in kept_energy)
+        log(t(f"Ранги {min(ranks)}–{max(ranks)}. Ниже цели до обрезки: {misses}/{n}.",
+              f"Ranks {min(ranks)}–{max(ranks)}. Below target before clipping: {misses}/{n}."))
     kept_energy.sort()
     log(t(f"\nСлоёв в LoRA: {n}, пропущено почти без изменений: {skipped}",
           f"\nLayers in the LoRA: {n}, skipped as almost unchanged: {skipped}"))
@@ -406,9 +505,12 @@ def cmd_extract(args):
     if args.dry_run:
         log(t("dry-run: файл не сохранён.", "dry-run: nothing saved."))
         return
-    md = {"anima_merger": json.dumps({"mode": "extract", "tuned": args.tuned, "base": args.base,
-                                      "rank": args.rank, "deep": args.deep}, ensure_ascii=False),
-          "ss_network_dim": str(args.rank), "ss_network_alpha": str(args.rank)}
+    md = {"anima_lineage": lineage_metadata([("tuned", args.tuned, T.metadata), ("base", args.base, B.metadata)]),
+          "ss_sd_model_name": Path(args.base).name,
+          "anima_merger": json.dumps({"mode": "extract", "tuned": args.tuned, "base": args.base,
+                                      "rank": args.rank, "energy": energy, "deep": args.deep}, ensure_ascii=False),
+          "anima_blocks": str(T.num_blocks),
+          "ss_network_dim": str(max(ranks)), "ss_network_alpha": str(max(ranks))}
     log(t(f"\nСохраняю {args.out}...", f"\nSaving {args.out}..."))
     save_with_progress(out, args.out, md)
     log(t("Готово.", "Done."))
@@ -416,7 +518,7 @@ def cmd_extract(args):
 
 # ------------------------------------------------------------ LoRA convert --
 
-def convert_one(path, out_path, to_blocks, m_inserted):
+def convert_one(path, out_path, to_blocks, m_inserted, source="auto"):
     f = safe_open(path, framework="pt", device="cpu")
     keys = list(f.keys())
     md = dict(f.metadata() or {})
@@ -429,7 +531,7 @@ def convert_one(path, out_path, to_blocks, m_inserted):
                 break
         else:
             other.append(k)
-    nb = lora_block_count(modules)
+    nb = source_depth(modules, md, source)
     if nb not in (28, 40):
         log(t(f"  {Path(path).name}: в LoRA {nb or 'нет'} блоков — это не Anima 2B/2.9B, пропуск.",
               f"  {Path(path).name}: the LoRA has {nb or 'no'} blocks — not Anima 2B/2.9B, skipped."))
@@ -438,6 +540,9 @@ def convert_one(path, out_path, to_blocks, m_inserted):
     if target == nb:
         log(t(f"  {Path(path).name}: уже для {nb} блоков, пропуск.", f"  {Path(path).name}: already for {nb} blocks, skipped."))
         return False
+    if nb == 28 and m_inserted not in (0, 1) and any("dora" in parts for parts in modules.values()):
+        raise SystemExit(t("DoRA: выбери 0 или 1 для вставленных блоков либо вшей адаптер в модель.",
+                           "DoRA: choose 0 or 1 for inserted blocks or bake into the base model."))
     out = {}
     moved = copied = dropped = 0
     for name, parts in modules.items():
@@ -461,9 +566,10 @@ def convert_one(path, out_path, to_blocks, m_inserted):
             scaled = False
             for role, (k, suf) in parts.items():
                 x = f.get_tensor(k)
-                if coef != 1.0 and not scaled and role in SCALE_ROLE:
+                if coef != 1.0 and (role == "diff_b" or (not scaled and role in SCALE_ROLE)):
                     x = (x.float() * coef).to(x.dtype)
-                    scaled = True
+                    if role != "diff_b":
+                        scaled = True
                 out[nn + suf] = x
             if coef == 1.0:
                 moved += 1
@@ -471,6 +577,8 @@ def convert_one(path, out_path, to_blocks, m_inserted):
                 copied += 1
     for k in other:
         out[k] = f.get_tensor(k)
+    md["anima_blocks"] = str(target)
+    md["anima_lineage"] = lineage_metadata([("source", path, md)])
     md["anima_merger"] = json.dumps({"mode": "lora-convert", "source": str(path), "from_blocks": nb,
                                      "to_blocks": target, "m_inserted": m_inserted}, ensure_ascii=False)
     log(t(f"  {Path(path).name}: {nb} → {target} блоков. Перенесено модулей: {moved}",
@@ -502,6 +610,7 @@ def cmd_lora_convert(args):
     if args.out and len(files) > 1:
         raise SystemExit(t("--out только для одного файла; для нескольких используй --out-dir.",
                            "--out is for a single file; use --out-dir for several."))
+    plan = []
     done = 0
     for i, p in enumerate(files, 1):
         log(f"\n[{i}/{len(files)}] {p}")
@@ -517,13 +626,14 @@ def cmd_lora_convert(args):
             folder.mkdir(parents=True, exist_ok=True)
             suffix = args.suffix
             if not suffix:
-                nb = lora_block_count(safe_open(p, framework="pt", device="cpu").keys())
+                with safe_open(p, framework="pt", device="cpu") as src:
+                    nb = source_depth(src.keys(), src.metadata() or {}, args.source_blocks)
                 suffix = "_2.9B" if (to_blocks or (40 if nb == 28 else 28)) == 40 else "_2B"
             op = str(folder / (Path(p).stem + suffix + ".safetensors"))
-        if os.path.abspath(op) == os.path.abspath(p):
-            raise SystemExit(t("Выходной файл совпадает с исходным — выбери другое имя.",
-                               "The output file equals the input — choose another name."))
-        if convert_one(p, op, to_blocks, args.m_inserted):
+        plan.append((p, op))
+    check_outputs(op for _, op in plan)
+    for p, op in plan:
+        if convert_one(p, op, to_blocks, args.m_inserted, args.source_blocks):
             done += 1
     log(t(f"\nГотово: сконвертировано {done} из {len(files)}.", f"\nDone: converted {done} of {len(files)}."))
 
@@ -585,7 +695,9 @@ def cmd_lora_merge(args):
             path, st = spec, 1.0
         f, groups, unknown, md = group_lora(path)
         groups = {n: g for n, g in groups.items() if not any(n.lower().startswith(p) for p in TE_PREFIXES)}
-        nb = lora_block_count(groups)
+        if not math.isfinite(st):
+            raise SystemExit("Non-finite LoRA strength")
+        nb = source_depth(groups, md, args.source_blocks)
         kinds = {("lora" if ("up" in g and "down" in g and "mid" not in g) else "other") for g in groups.values()}
         if any("dora" in g for g in groups.values()):
             raise SystemExit(t(f"{Path(path).name} — это DoRA: её правка зависит от весов модели, смешать её с другими "
@@ -724,10 +836,14 @@ def cmd_lora_merge(args):
     if args.dry_run:
         log(t("dry-run: файл не сохранён.", "dry-run: nothing saved."))
         return
-    md = {"anima_merger": json.dumps({"mode": "lora-merge", "loras": args.lora, "deep": args.deep,
+    md = {"anima_lineage": lineage_metadata([(f"LoRA {i}", src["path"], src["meta"])
+                                           for i, src in enumerate(srcs, 1)]),
+          "anima_merger": json.dumps({"mode": "lora-merge", "loras": args.lora, "deep": args.deep,
                                       "merge_mode": mode, "rank": args.rank if mode == "svd" else total_rank},
                                      ensure_ascii=False),
           "ss_network_dim": str(total_rank), "ss_network_alpha": str(total_rank)}
+    if nbs:
+        md["anima_blocks"] = str(next(iter(nbs)))
     for k in ("ss_network_module", "ss_base_model_version", "modelspec.architecture"):
         if k in srcs[0]["meta"]:
             md[k] = srcs[0]["meta"][k]
@@ -762,6 +878,11 @@ def add_parsers(sub):
                           "2B LoRA on a 2.9B model: share for inserted blocks (0 = leave alone)"))
     p.add_argument("--save-dtype", choices=list(DTYPES), default=None)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--balance", type=float, metavar="PERCENT",
+                   help=t("Сравнить LoRA и предложить силы без записи", "Compare adapters and suggest strengths without writing"))
+    p.add_argument("--priorities", default="", help=t("Приоритеты LoRA через запятую", "Comma-separated priorities"))
+    p.add_argument("--source-blocks", choices=["auto", "28", "40"], default="auto",
+                   help=t("Исходная архитектура LoRA", "Source LoRA architecture"))
     p.set_defaults(func=cmd_bake)
 
     p = sub.add_parser("extract", help=t("извлечь LoRA как разницу двух моделей (SVD)",
@@ -783,6 +904,8 @@ def add_parsers(sub):
     p.add_argument("--device", default="auto")
     p.add_argument("--save-dtype", choices=list(DTYPES), default="bf16")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--energy", type=float, help=t("Доля энергии SVD (0–1), ранг задаёт потолок",
+                                                  "SVD energy fraction (0–1), rank is the ceiling"))
     p.set_defaults(func=cmd_extract)
 
     p = sub.add_parser("lora-convert", help=t("сконвертировать LoRA 2B <-> 2.9B (файл в файл)",
@@ -798,6 +921,8 @@ def add_parsers(sub):
                                                      "output folder (default: next to the source)"))
     p.add_argument("--suffix", default="", help=t("суффикс имени (по умолчанию _2.9B / _2B)",
                                                   "name suffix (default _2.9B / _2B)"))
+    p.add_argument("--source-blocks", choices=["auto", "28", "40"], default="auto",
+                   help=t("Исходная архитектура LoRA", "Source LoRA architecture"))
     p.set_defaults(func=cmd_lora_convert)
 
     p = sub.add_parser("lora-merge", help=t("смешать несколько LoRA в одну", "mix several LoRAs into one"))
@@ -813,4 +938,6 @@ def add_parsers(sub):
     p.add_argument("--device", default="auto")
     p.add_argument("--save-dtype", choices=list(DTYPES), default="bf16")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--source-blocks", choices=["auto", "28", "40"], default="auto",
+                   help=t("Исходная архитектура LoRA", "Source LoRA architecture"))
     p.set_defaults(func=cmd_lora_merge)

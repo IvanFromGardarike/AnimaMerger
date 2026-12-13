@@ -1,4 +1,4 @@
-# Anima Merger 1.1
+# Anima Merger 1.5
 
 A local tool for **Anima** image models (2B, 28 blocks, and 2.9B, 40 blocks): merging, baking and extracting LoRAs, porting fine-tunes between 2B and 2.9B, converting LoRA files, and **analyzing** models and LoRAs with visual HTML reports.
 
@@ -58,6 +58,31 @@ As in Forge Neo recipes: `0.5, L16-L27:mlp.layer1 mlp.layer2:0.2, L00-L27:adaln:
 - `adapter:*:0` / `adapter:self_attn:0.5` — rules for the LLM adapter (`llm_adapter`);
 - `^cross_attn` — match only from the start of the layer name. Plain `cross_attn` also matches `adaln_modulation_cross_attn`; the tool warns when a rule catches adaLN layers like that.
 
+## Python computation core
+
+Use `merge_core.py` with PyTorch and the adjacent `auto_math.py`. Create one engine per job. Supply matching CPU tensors of equal shape in stable order. Consume the full grid before advancing to the next tensor. Keep the grid width constant for DARE. Treat outputs as read-only because M=0 returns A itself.
+
+`merge_core.recommend_merge` accepts three sources with `get(key)`, `shape(key)` and a `blocks` attribute, three mappings from `("b", block_index, layer_name)` to keys, and a target percentage. Optional `on_step()` runs once per A key. The caller handles key matching, layer rules, file writes and reporting.
+
+```python
+import torch
+from merge_core import MergeEngine
+
+engine = MergeEngine("ties", density=0.25, seed=42)
+a, b, c = torch.ones(4, 4), torch.eye(4), torch.zeros(4, 4)
+for tensor in engine.merge(a, b, c, [0.25, 0.5, 1.0]):
+    print(tensor.norm().item())
+```
+
+## Queue and history
+
+Start operations with the usual Gradio buttons. One worker runs jobs sequentially. A multi-step recipe is one job. Under **Queue and history**, enter an ID, select an action and click **Apply**. The table refreshes every three seconds.
+
+- Waiting jobs have priorities 1, 0 and −1. Lower IDs run first within each priority. Running work is never preempted.
+- Cancel by ID for a pending or active job. **Stop** targets only the active job. Completed outputs of earlier steps remain on disk.
+- After restart, check the paths and resume each `held` job explicitly. Previously running work becomes `interrupted` and is never automatically repeated. Restored recipes keep intermediate files. Recalculate interactive recommendations after restart.
+- Local `task_queue.json` stores commands, paths, the last 100 completed records and error details. Keep it private. Run one app instance per directory. Standalone CLI processes do not use this queue.
+
 ## Command line
 
 Every UI action is a command: `python anima_merger.py <command> --help`
@@ -72,6 +97,112 @@ python anima_merger.py genome --models models_folder --base anima_base.safetenso
 ```
 
 Set `ANIMA_LANG=en` or `ru` for the language of the CLI messages, `ANIMA_MERGER_PORT` to change the UI port.
+
+## LoRA conflicts and auto balance
+
+On **Bake LoRA**, choose a model, add adapters at their starting strengths and open **LoRA conflicts and auto balance**. Choose a weight change limit (default 2%) and click **Compare and calculate**. Analysis writes no model. **Apply strengths to list** only updates the table. Start baking separately.
+
+- Priorities follow nonempty rows. Leave blank for equal priorities. For example, `3,1` gives the first adapter three times the individual norm allowance of the second when both are active. Use numbers above 0 and up to 100.
+- Impact is the adapter delta norm after strength, deep rules and block mapping, divided by the base norm over the union of targeted tensors. Bias and DoRA are included. Combined estimates include the per-layer cap before dtype rounding and grid scaling.
+- Pairwise cosine uses shared tensors with nonzero changes before clipping. Negative values indicate opposing directions. A dash means no overlap. Strongest conflict shows the tensor with the most negative dot product. Check visual compatibility with generated samples.
+- The squared budget is allocated in proportion to squared priorities. Strengths can only decrease in magnitude and keep their original sign. If the combination still exceeds the limit, all suggestions scale down together. Reduced cancellation may increase the combined delta. Review the before and after estimates. The default 2% is a starting point.
+- Recalculate after editing inputs or changing files. Each pair requires comparisons on shared layers, so longer lists use more memory and time.
+
+```bash
+python anima_merger.py bake --model Base.safetensors --lora Character.safetensors:0.8 --lora Style.safetensors:0.6 --balance 2 --priorities 3,1
+```
+
+The command prints suggestions and an `@@BALANCE` JSON line. Each entry in `pairs` contains two one-based adapter indices, shared tensor count, opposing count, cosine and strongest conflict key.
+
+## Finding a candidate C for B
+
+Select B and open the parent picker in Merge / rebase. Choose candidates or leave the list empty to search models recursively. Compare with B, review the ranking and apply your selection to C. Start the merge separately.
+
+Lower ‖B − C‖ / ‖B‖ means closer weights. Copies of B and incompatible models are excluded. Cached profiles give approximate distances by default. Use exact mode to compare all weights. Choose manually if only one candidate qualifies, the best distance exceeds 20%, or the runner-up is within 30% of the best distance. The closest match may be a later checkpoint.
+
+The command emits JSON prefixed with `@@PARENT`. Add `--exact` for full comparison. Do not combine `--suggest` with `--base`.
+
+```bash
+python anima_merger.py parent --target B.safetensors --cands models --suggest
+```
+
+## TIES, DARE-TIES and SVD Delta
+
+For `ties` and `dare_ties`, choose A and B sharing a base C. TIES retains the largest absolute entries of each task vector A−C and B−C according to `--density`. DARE-TIES independently drops entries at random and divides survivors by density. Low densities can amplify individual changes substantially.
+
+The sum elects the sign. Only entries matching it are averaged, with zero for ties. M=1 yields C plus this consensus, M=0 keeps A. Intermediate values interpolate linearly. Try M=0.25, 0.5 and 1.
+
+In `svd_delta`, A receives M times a low-rank approximation of B−C capped at `--svd-rank` (default 64). Large matrices use seeded randomized SVD. All grid outputs share one decomposition per matrix. Output size stays comparable at the same dtype. All three modes use plain A + M × (B−C) for scalars and vectors.
+
+```bash
+python anima_merger.py merge --a A.safetensors --b B.safetensors --c C.safetensors --mode ties --density 0.2 --m 0.5 --out ties.safetensors
+```
+
+## Model and LoRA lineage
+
+Open **Source lineage and training** in the metadata report. Direct inputs come first. The Via column identifies intermediate files for older inputs. Training details refer to the named source. Top-level fields can be inherited from A.
+
+Merger reads existing Anima Trainer `ss_*` fields including the declared base name and SHA-256, epoch, steps, rank and training settings when available. LoRA extraction writes the base filename to `ss_sd_model_name`. A reported base hash is not independently verified. Filenames alone cannot establish ancestry.
+
+The latest recipe stays in `anima_merger`. Merge, cross, bake, extract, lora-convert and lora-merge write a version 1 `anima_lineage` summary. Up to 64 rows are retained, prioritizing direct inputs. Legacy recipes offer partial history only. The summary uses filenames without directories. Original metadata and the current recipe can still include full paths.
+
+```bash
+python anima_merger.py meta --files result.safetensors
+```
+
+## Resource estimates and Auto M reuse
+
+Click **Estimate RAM and disk** before merging, or append `--estimate` to a merge command with `--out` or `--grid`. This checks output paths and available space including all headers, without writing models or validating weight values. Use `--preflight` separately to check NaN/Inf. Older safetensors versions without get_dtype may need tensor access to identify dtypes.
+
+The RAM figure approximates working tensors from the largest output tensor and mode-specific buffer counts. Mapped files, Python, the OS cache and library workspaces, especially SVD, can raise total usage. Grid variants are processed sequentially per tensor.
+
+In Gradio change the target percentage and click **Calculate M** again. The session keeps the last block measurements without weights. Changing file paths, sizes, modification times, mode, seed or rank cap triggers fresh analysis. Start a new session if replacing files while preserving all these attributes.
+
+## Preflight and M grids
+
+Enter comma-separated values such as `0.2,0.5,0.8` in the Merge tab. **Check without saving** checks output names, combined space per volume, key and shape compatibility, finite matched inputs and finite outputs after casting. The log shows the largest relative block deltas and counts block tensors where the dot product of A−C and B−C is negative. This statistic does not predict image quality. Missing or incompatible tensors keep A's weights.
+
+Preflight runs the calculations without writing model files. It is an optional separate pass. Merge reads the inputs and computes B−C once across the grid. Each result gets independent `{M}` substitutions and a separate seeded DARE generator. Allow disk space for all temporary files. Results are published individually after the full grid finishes computing.
+
+```bash
+python anima_merger.py merge --a A.safetensors --b B.safetensors --c C.safetensors --grid 0.2 low.safetensors --grid 0.8 high.safetensors --preflight
+```
+
+Remove `--preflight` to write the files. For a single result use `--m 0.5 --out result.safetensors` instead of `--grid`. Single-pass grids are available for `merge`.
+
+## Auto M and adaptive rank
+
+Choose A, B and C, expand **Auto M**, set a target (try 1%) and click **Calculate M**. Preview writes no model. Inspect the skipped keys and table. Uncheck Per block to use a single M. Apply parameters clears deep and the adaLN override, sets non-block M to zero and fills the multipliers. Start the merge separately.
+
+Select the mode first. Auto M supports all modes except nonlinear `normdir` and uses the selected seed. Density and rank use the upper median of estimates from up to 12 sampled block matrices, skipping zero deltas.
+
+- Top-K and TIES target 90% of squared delta energy.
+- SVD Delta targets the same energy within the selected rank cap. This may leave the target out of reach.
+- DARE and DARE-TIES estimate a keep probability of at least 50%, targeting a relative standard deviation of at most 20% for retained energy on individual samples.
+- Both consensus modes sample both task vectors. For CLI merges copy the settings from `@@AUTO`, keeping mode and seed unchanged. For local scaling supply `--block-m` and `--m-nonblock 0`.
+
+Auto M then processes all matching blocks. SVD analysis can cost about as much as a merge. DARE now advances its random stream even for zero multipliers, so older recipes with disabled blocks may produce different results.
+
+For matching tensors in each block, compute the Frobenius norm ratio `r = ‖merge(M=1)−A‖ / ‖A‖`. Global M divides the target fraction by the median nonzero r. Local M divides it by that block's r. Both are capped at one. Zero base or delta norms give a local M of zero. This estimates weight changes. Check visual results on your own prompts.
+
+When extracting a LoRA, leave energy at 0 for fixed ranks or choose e.g. 95% to treat rank and adaLN rank as ceilings. Each layer uses the smallest available rank estimated to retain the requested fraction of squared delta energy before clipping and casting. The log counts layers below target. Your loader must support per-layer ranks.
+
+```bash
+python anima_merger.py merge --a A.safetensors --b B.safetensors --c C.safetensors --mode svd_delta --svd-rank 64 --recommend 1
+python anima_merger.py extract --tuned B.safetensors --base C.safetensors --energy 0.95 --rank 128 --out style.safetensors
+```
+
+Both `merge` and `bake` compute and write one output tensor at a time. Available disk space is checked before writing.
+
+## Partial adapters and output files
+
+Use `--source-blocks 28` or `--source-blocks 40` with `bake`, `lora-convert` or `lora-merge`. The Source LoRA architecture selector applies to the whole list. In a bake recipe use `source_blocks=40`.
+
+Auto reads the `anima_blocks` metadata written by extraction, conversion and adapter mixing. Without metadata, any block 28–39 indicates 2.9B. The complete range 0–27 defaults to 2B. **Explicitly select 2.9B if you trained only blocks 0–27 of a 2.9B model.** Smaller subsets within 0–27 require an explicit choice.
+
+When converting DoRA from 2B to 2.9B, use 0 or 1 for inserted blocks. For fractional strength, bake into the base model.
+
+Choose fresh output names. Existing results will not be overwritten. Recipe steps need unique names. For example, `Final = bake model=Base lora=$Style:0.7` applies a previous step's adapter at strength 0.7.
 
 ## Notes
 

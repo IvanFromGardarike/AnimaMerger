@@ -20,7 +20,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from amutil import (t, log, Progress, pick_device, PREFIXES, short, unique_labels, ltype, read_header, file_kind)
+from amutil import (read_lineage, t, log, Progress, pick_device, PREFIXES, short, unique_labels, ltype, read_header, file_kind)
 from report import Report
 import profiles
 
@@ -205,27 +205,86 @@ def resolve_models(args_models):
 
 # ------------------------------------------------------------------- parent --
 
+def parent_layout(src):
+    return {k: src.shape(k) for k in src.map if src.dtype(k) in FLOAT}
+
+
+def parent_ranking(target, candidates, keys, distances, unchanged, target_sq, exact):
+    """Describe separation from the runner-up, not a probability of ancestry."""
+    if not math.isfinite(target_sq) or target_sq <= 0:
+        raise SystemExit(t("Нулевая или неконечная норма B.", "Zero or non-finite target norm."))
+    ranking = []
+    for model, d2, count in zip(candidates, distances, unchanged):
+        if not math.isfinite(d2):
+            log(t("Неконечное расстояние, пропуск: ", "Non-finite distance, skipped: ") + model.path)
+            continue
+        if d2 == 0:
+            log(t("Копия B или нулевая дистанция, пропуск: ", "Copy of B or zero distance, skipped: ") + model.path)
+            continue
+        ranking.append(dict(path=model.path, distance_pct=100 * math.sqrt(d2 / target_sq),
+                            unchanged=int(count), tensors=len(keys)))
+    ranking.sort(key=lambda r: (r["distance_pct"], r["path"].casefold()))
+    if not ranking:
+        raise SystemExit(t("Нет отличающихся от B совместимых моделей.",
+                           "No compatible models distinct from B."))
+    best = ranking[0]
+    gap = ranking[1]["distance_pct"] / best["distance_pct"] if len(ranking) > 1 else None
+    if gap is None:
+        reason = "single"
+    elif best["distance_pct"] > 20:
+        reason = "distant"
+    elif gap <= 1.1:
+        reason = "tie"
+    elif gap <= 1.3:
+        reason = "close"
+    else:
+        reason = "clear"
+    return dict(target=target.path, exact=exact, ranking=ranking, gap=gap, reason=reason,
+                suggested=best["path"] if reason == "clear" else None)
+
+
 def cmd_parent(args):
+    suggest = getattr(args, "suggest", False)
+    if suggest and args.base:
+        raise SystemExit("--suggest cannot be used with --base")
     dev = pick_device(args.device)
     ex = getattr(args, "exact", False)
     T = open_src(args.target, ex)
-    cands = [c for c in resolve_models(args.cands) if os.path.abspath(c) != os.path.abspath(args.target)]
+    layout = parent_layout(T)
+    if not ex and layout != parent_layout(Src(T.path)):
+        raise SystemExit("Stale target profile. Rebuild or use --exact.")
+    if not T.nblocks or not layout or file_kind(args.target)["kind"] != "model":
+        raise SystemExit(t("Выбери модель с весами DiT.", "Select a model with DiT weights."))
     C = []
-    for p in cands:
-        if file_kind(p)["kind"] != "model":
+    B = None
+    pool = list(args.cands)
+    if args.base:
+        pool.append(args.base)
+    for p in resolve_models(pool):
+        if os.path.normcase(os.path.realpath(p)) == os.path.normcase(os.path.realpath(args.target)):
             continue
-        s = open_src(p, ex)
-        if s.nblocks != T.nblocks:
-            log(t(f"  пропуск {short(p)}: {s.nblocks} блоков, а у цели {T.nblocks}",
-                  f"  skipped {short(p)}: {s.nblocks} blocks, the target has {T.nblocks}"))
+        info = file_kind(p)
+        if info["kind"] != "model" or info["blocks"] != T.nblocks:
             continue
-        C.append(s)
-    B = open_src(args.base, ex) if args.base else None
-    if B is not None and all(os.path.abspath(c.path) != os.path.abspath(B.path) for c in C) \
-            and B.nblocks == T.nblocks:
-        C.append(B)
+        try:
+            # Check headers before building a potentially expensive profile.
+            header = Src(p)
+            if header.nblocks != T.nblocks or parent_layout(header) != layout:
+                log(t("Несовместимые ключи или формы, пропуск: ", "Incompatible keys or shapes, skipped: ") + p)
+                continue
+            candidate = header if ex else open_src(p)
+            if not ex and parent_layout(candidate) != layout:
+                raise ValueError("Stale profile. Rebuild or use --exact.")
+        except Exception as exc:
+            log(t("Пропуск файла: ", "Skipped file: ") + f"{p}: {exc}")
+            continue
+        C.append(candidate)
+        if args.base and os.path.isfile(args.base) and os.path.samefile(p, args.base):
+            B = candidate
+    if args.base and B is None:
+        raise SystemExit(t("Эталон совпадает с целью или несовместим.", "Reference is the target or incompatible."))
     if not C:
-        raise SystemExit(t("Нет кандидатов с тем же числом блоков.", "No candidates with the same block count."))
+        raise SystemExit(t("Нет кандидатов с совместимыми весами.", "No candidates with compatible weights."))
     names = unique_labels([c.path for c in C], 34)
     log(t("Цель: ", "Target: ") + short(T.path, 60))
     log(t("Кандидаты: ", "Candidates: ") + ", ".join(names))
@@ -236,25 +295,31 @@ def cmd_parent(args):
     tb2 = torch.zeros((), dtype=torch.float64, device=dev)
     cb2 = torch.zeros(nc, dtype=torch.float64, device=dev)
     dot = torch.zeros(nc, dtype=torch.float64, device=dev)
-    keys = [k for k in T.map if T.dtype(k) in FLOAT]
+    keys = list(layout)
+    target_sq = torch.zeros((), dtype=torch.float64, device=dev)
+    unchanged = torch.zeros(nc, dtype=torch.int64, device=dev)
     prog = Progress(len(keys), t("Поиск родителя", "Finding parent"))
     for k in keys:
         prog.step()
         x = T.get(k, dev)
-        shp = T.shape(k)
+        if suggest:
+            target_sq += (x * x).sum(dtype=torch.float64)
         bi, tp = key_type(k)
         ti = TYPES.index(tp)
         bb = None
-        if B is not None and B.has(k) and B.shape(k) == shp:
+        if B is not None:
             bb = B.get(k, dev)
             tdel = x - bb
             tb2 += (tdel * tdel).sum().double()
         for j, c in enumerate(C):
-            if not c.has(k) or c.shape(k) != shp:
-                continue
             y = c.get(k, dev)
             d = x - y
-            s = (d * d).sum().double()
+            s = (d * d).sum(dtype=torch.float64)
+            if suggest:
+                if ex:
+                    unchanged[j] += (s == 0)
+                elif T.dtype(k) == c.dtype(k) and T.fp(k) == c.fp(k):
+                    unchanged[j] += 1
             d2[j] += s
             d2t[j, ti] += s
             if bi is not None:
@@ -265,6 +330,23 @@ def cmd_parent(args):
                 dot[j] += (tdel * cd).sum().double()
     d2, d2b, d2t = d2.cpu().numpy(), d2b.cpu().numpy(), d2t.cpu().numpy()
     tb2, cb2, dot = float(tb2), cb2.cpu().numpy(), dot.cpu().numpy()
+    if suggest:
+        # A sparse change can fall entirely outside the sketch. Resolve such
+        # zero distances from full weights instead of discarding the candidate.
+        if not ex:
+            for j, candidate in enumerate(C):
+                if d2[j] == 0 and int(unchanged[j]) != len(keys):
+                    left, right = Src(T.path), Src(candidate.path)
+                    for key in keys:
+                        if T.dtype(key) == candidate.dtype(key) and T.fp(key) == candidate.fp(key):
+                            continue
+                        delta = left.get(key, dev) - right.get(key, dev)
+                        d2[j] += float((delta * delta).sum(dtype=torch.float64))
+        result = parent_ranking(T, C, keys, d2, unchanged.cpu().tolist(), float(target_sq), ex)
+        for i, row in enumerate(result["ranking"], 1):
+            log(f"{i}. {row['path']} · {row['distance_pct']:.6g}% · {row['unchanged']}/{len(keys)}")
+        log("@@PARENT " + json.dumps(result, ensure_ascii=False, allow_nan=False))
+        return
     order = list(np.argsort(d2))
 
     R = Report("parent", t("Поиск родителя: ", "Parent search: ") + short(T.path, 60),
@@ -774,6 +856,9 @@ def cmd_blocks(args):
 # --------------------------------------------------------------------- meta --
 
 TRAIN_KEYS = [
+    ("ss_new_sd_model_hash", "base SHA-256", "SHA-256 базы"),
+    ("ss_sd_model_hash", "legacy base hash", "старый хеш базы"),
+    ("ss_base_model_version", "base version", "версия базы"),
     ("ss_sd_model_name", "base model", "базовая модель"), ("ss_network_module", "network", "сеть"),
     ("ss_network_dim", "dim", "dim"), ("ss_network_alpha", "alpha", "alpha"),
     ("ss_network_args", "network args", "network args"), ("ss_learning_rate", "LR", "LR"),
@@ -838,6 +923,18 @@ def cmd_meta(args):
         title = meta.get("modelspec.title")
         if title or meta.get("modelspec.author"):
             R.note(" · ".join(x for x in (title, meta.get("modelspec.author"), meta.get("modelspec.date")) if x))
+        lineage, partial = read_lineage(meta)
+        if lineage:
+            R.h3(t("Происхождение и обучение источников", "Source lineage and training"))
+            R.table([t("Через", "Via"), t("Роль", "Role"), t("Файл", "File"), t("Операция", "Operation"),
+                     "M", t("База", "Base"), t("Эпоха", "Epoch"), t("Шаги", "Steps"), "Dim", "SHA-256"],
+                    [[r.get("via", "—"), r.get("role", ""), r["file"], r.get("delta_mode", r.get("mode", "")),
+                      r.get("M", ""), r.get("ss_sd_model_name", ""), r.get("ss_epoch", ""), r.get("ss_steps", ""),
+                      r.get("ss_network_dim", r.get("rank", "")), r.get("ss_new_sd_model_hash", "")]
+                     for r in lineage])
+            if partial:
+                R.note(t("История сокращена.", "History truncated."))
+            R.data.setdefault("lineage", {})[p] = {"sources": lineage, "truncated": partial}
         if "anima_merger" in meta:
             R.h3(t("Как сделана (AnimaMerger)", "How it was made (AnimaMerger)"))
             R.pre(pretty_json(meta["anima_merger"]))
@@ -852,7 +949,7 @@ def cmd_meta(args):
         if meta.get("modelspec.description"):
             R.details(t("Описание", "Description"), f"<pre>{meta['modelspec.description'][:3000]}</pre>")
         other = sorted(k for k in meta if not k.startswith(("ss_", "modelspec.")) and k not in
-                       ("anima_merger", "sd_merge_recipe", "sd_merge_models", "recipe", "workflow", "prompt"))
+                       ("anima_lineage", "anima_merger", "sd_merge_recipe", "sd_merge_models", "recipe", "workflow", "prompt"))
         if other:
             R.note(t("Прочие поля: ", "Other fields: ") + ", ".join(other[:30]))
         R.data.setdefault("files", {})[p] = {k: (v[:4000] if isinstance(v, str) else v) for k, v in meta.items()
@@ -1207,6 +1304,8 @@ def add_parsers(sub):
     p.add_argument("--base", default=None, help=t("официальная база (для масштаба и косинусов)", "official base (for scale and cosines)"))
     p.add_argument("--device", default="auto", help=dev_help)
     p.add_argument("--exact", action="store_true", help=t("точно, без профилей: читать модели целиком (медленно)", "exact, no profiles: read models whole (slow)"))
+    p.add_argument("--suggest", action="store_true",
+                   help=t("Ранжировать кандидатов для поля C без HTML", "Rank candidates for C without HTML"))
     p.set_defaults(func=cmd_parent)
 
     p = sub.add_parser("family", help=t("семейное древо моделей", "family tree of models"))

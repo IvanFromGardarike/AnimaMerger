@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+from auto_math import scale_auto_m
+
 ROOT = Path(__file__).resolve().parent
 SETTINGS_FILE = ROOT / "settings.json"
 
@@ -258,3 +260,85 @@ def safe_print_setup():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+
+
+def check_outputs(paths):
+    """Reject collisions before starting a batch, including existing results."""
+    seen = set()
+    for path in paths:
+        key = os.path.normcase(os.path.realpath(path))
+        if key in seen or os.path.lexists(path):
+            raise FileExistsError(t(f"Файл уже существует или имя повторяется: {path}. Выбери другое имя.",
+                                    f"Existing or duplicate output: {path}. Choose a different name."))
+        seen.add(key)
+
+
+# Trainer's existing safetensors fields. Do not copy dataset paths or captions into lineage.
+TRAINER_FIELDS = (
+    "ss_sd_model_name", "ss_new_sd_model_hash", "ss_sd_model_hash", "ss_base_model_version",
+    "ss_network_module", "ss_network_dim", "ss_network_alpha", "ss_epoch", "ss_steps",
+    "ss_learning_rate", "ss_optimizer", "ss_lr_scheduler", "ss_seed", "ss_resolution",
+)
+LINEAGE_LIMIT = 64
+
+
+def _metadata_object(raw):
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _basename(name):
+    return str(name).replace("\\", "/").rsplit("/", 1)[-1][:255]
+
+
+def _summary(record):
+    row = {k: str(record[k])[:128] for k in ("role", "mode", "delta_mode", "M", "rank", "strength")
+           if k in record and isinstance(record[k], (str, int, float))}
+    row["file"] = _basename(record.get("file", ""))
+    if record.get("via"):
+        row["via"] = _basename(record["via"])
+    for field in TRAINER_FIELDS:
+        value = record.get(field)
+        if isinstance(value, str) and value:
+            row[field] = _basename(value) if field == "ss_sd_model_name" else value[:128]
+    return row
+
+
+def read_lineage(meta):
+    data = _metadata_object(meta.get("anima_lineage"))
+    if data.get("version") != 1 or not isinstance(data.get("sources"), list):
+        return [], False
+    rows = data["sources"]
+    return ([_summary(row) for row in rows[:LINEAGE_LIMIT] if isinstance(row, dict)],
+            bool(data.get("truncated")) or len(rows) > LINEAGE_LIMIT)
+
+
+def lineage_metadata(sources):
+    """Flat direct inputs first, then distinct ancestor summaries. No recursive recipes."""
+    direct, ancestors = [], []
+    truncated = False
+    for role, path, meta in sources:
+        recipe = _metadata_object(meta.get("anima_merger"))
+        item = {"role": role, "file": path}
+        if recipe:
+            item.update({k: recipe[k] for k in ("mode", "delta_mode", "M", "rank") if k in recipe})
+        else:
+            item.update({k: meta[k] for k in TRAINER_FIELDS if k in meta})
+        direct.append(_summary(item))
+        rows, partial = read_lineage(meta)
+        truncated |= partial
+        if not rows and recipe:
+            for field in ("A", "B", "C", "model", "base", "tuned", "target", "ft", "ft_base", "source"):
+                if isinstance(recipe.get(field), str):
+                    rows.append({"role": field, "file": _basename(recipe[field])})
+        for row in rows:
+            row.setdefault("via", _basename(path))
+            if row not in ancestors:
+                ancestors.append(row)
+    rows = direct + ancestors
+    return json.dumps({"version": 1, "direct": min(len(direct), LINEAGE_LIMIT),
+                       "truncated": truncated or len(rows) > LINEAGE_LIMIT,
+                       "sources": rows[:LINEAGE_LIMIT]}, ensure_ascii=False, separators=(",", ":"))
