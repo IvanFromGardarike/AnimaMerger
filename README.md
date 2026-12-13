@@ -73,6 +73,16 @@ python anima_merger.py genome --models models_folder --base anima_base.safetenso
 
 Set `ANIMA_LANG=en` or `ru` for the language of the CLI messages, `ANIMA_MERGER_PORT` to change the UI port.
 
+## Partial adapters and output files
+
+Use `--source-blocks 28` or `--source-blocks 40` with `bake`, `lora-convert` or `lora-merge`. The Source LoRA architecture selector applies to the whole list. In a bake recipe use `source_blocks=40`.
+
+Auto reads the `anima_blocks` metadata written by extraction, conversion and adapter mixing. Without metadata, any block 28–39 indicates 2.9B. The complete range 0–27 defaults to 2B. **Explicitly select 2.9B if you trained only blocks 0–27 of a 2.9B model.** Smaller subsets within 0–27 require an explicit choice.
+
+When converting DoRA from 2B to 2.9B, use 0 or 1 for inserted blocks. For fractional strength, bake into the base model.
+
+Choose fresh output names. Existing results will not be overwritten. Recipe steps need unique names. For example, `Final = bake model=Base lora=$Style:0.7` applies a previous step's adapter at strength 0.7.
+
 ## Notes
 
 - Saving shows progress and writes `name.safetensors.part` first; an interrupted save never leaves a half-written model under the real name.
