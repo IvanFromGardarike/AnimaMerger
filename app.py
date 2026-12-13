@@ -21,7 +21,18 @@ import gradio as gr
 
 from amutil import scale_auto_m, t, LANG, discover, guess_base, file_kind, check_outputs
 
-VERSION = "1.1"
+VERSION = "1.5"
+LOGO = """<svg class="euler" viewBox="0 0 70 64" role="img" aria-label="A B C">
+<g stroke="#111116" stroke-width="2.6">
+<circle cx="35" cy="20" r="18" fill="#ffda46"/>
+<circle cx="20" cy="44" r="18" fill="#bba3ff"/>
+<circle cx="50" cy="44" r="18" fill="#85dfbb"/>
+<circle cx="35" cy="20" r="18" fill="none"/>
+<circle cx="20" cy="44" r="18" fill="none"/>
+</g>
+<g text-anchor="middle" fill="#111116" style="font:900 19px Arial,sans-serif;letter-spacing:0">
+<text x="35" y="23">A</text><text x="16" y="52">B</text><text x="54" y="52">C</text>
+</g></svg>"""
 # Newer Gradio takes css/theme in launch() and warns when they are passed to Blocks(); older ones only accept Blocks().
 import warnings
 warnings.filterwarnings("ignore", message=r".*parameter in the Blocks constructor will be removed.*",
@@ -1015,12 +1026,129 @@ def check_recipe(text):
 
 # ----------------------------------------------------------------- UI -----
 
-CSS = """
-#log textarea {font-family: Consolas, 'Courier New', monospace; font-size: 12.5px;}
-#recipe textarea {font-family: Consolas, 'Courier New', monospace; font-size: 13px;}
-.small-note {opacity: .75; font-size: .9em}
-#lang {max-width: 200px}
+CSS = """body,body.dark,.gradio-container,.dark .gradio-container{
+ --paper:#f5f2e9;--card:#fffef9;--ink:#191a1c;--soft:#52545b;--field:#fff;
+ --line:#191a1c;--accent:#ffda46;--pop:#bba3ff;--lift:#17181b;
+ --font:'Segoe UI',Arial,sans-serif;--body-text-size:16px;--text-md:16px;
+ --text-sm:15px;--text-xs:14px;--block-label-text-size:15px;--block-info-text-size:14px;
+ --radius-lg:5px;--radius-md:4px;--radius-sm:3px;--layout-gap:14px;
+ --body-background-fill:var(--paper);--background-fill-primary:var(--card);
+ --background-fill-secondary:var(--paper);--block-background-fill:var(--card);
+ --input-background-fill:var(--field);--block-label-background-fill:transparent;
+ --block-label-text-color:var(--ink);--block-title-text-color:var(--ink);
+ --body-text-color:var(--ink);--body-text-color-subdued:var(--soft);--input-text-color:var(--ink);
+ --block-info-text-color:var(--soft);--color-accent:var(--pop);--color-accent-soft:var(--paper);
+ --button-secondary-background-fill:var(--card);--button-secondary-text-color:var(--ink);
+ --input-border-color:var(--line);--input-border-width:1.5px;--input-shadow:none;
+ --block-border-width:0px;--border-color-primary:var(--line);--block-padding:12px;
+ background:var(--paper)!important;color:var(--ink)!important;font-family:var(--font)!important}
+body.dark,.dark .gradio-container,.gradio-container.dark{
+ --paper:#18191c;--card:#26272d;--field:#1b1c21;--ink:#faf8ef;--soft:#c7c7cf;--line:#bcbcc2;--lift:#070708}
+.gradio-container{max-width:1280px!important;margin:auto!important;padding:22px 28px 50px!important}
+#mast{align-items:center;gap:14px;padding-bottom:4px}
+.brand{font-size:clamp(25px,3vw,36px);font-weight:900;letter-spacing:-1.6px;display:flex;align-items:center;gap:12px}
+.brand small{font:700 13px Consolas,monospace;letter-spacing:0;border:1.5px solid var(--line);padding:3px 6px;transform:rotate(-4deg)}
+.brand .euler{display:block;width:66px;height:60px;flex:none;filter:drop-shadow(1px 2px 0 #111)}
+@media(max-width:700px){#mast .brand{gap:7px;font-size:23px}#mast .euler{width:50px;height:46px}}
+#lang{max-width:120px;min-width:110px}
+#lang label{border:1.5px solid var(--line);padding:8px 10px!important;font-weight:800}
+#lang label:has(input:checked){background:var(--pop)!important;color:#161519!important}
+#lang input{position:absolute;opacity:0}
+#lang label:focus-within{outline:2px solid var(--pop)}
+.gradio-container button:is(.primary,.secondary,.stop),#mast button,#runmerge{
+ font-size:15px!important;font-weight:750!important;min-height:40px;border:2px solid var(--line)!important;
+ border-radius:5px!important;box-shadow:3px 3px 0 var(--lift)!important;transition:transform .1s}
+.gradio-container button:is(.primary,.secondary,.stop):hover{transform:translate(-1px,-1px)}
+.gradio-container button:is(.primary,.secondary,.stop):active{transform:translate(2px,2px);box-shadow:none!important}
+.gradio-container button.primary,#runmerge{background:var(--accent)!important;color:#121212!important;border-color:#111!important}
+.gradio-container button.stop{background:#ff9486!important;color:#19191b!important;border-color:#111!important}
+.gradio-container .tabitem{border:0!important;padding:6px 0!important}
+.gradio-container .sheet{background:var(--card);border:2px solid var(--line);padding:18px 20px!important;
+ border-radius:6px;box-shadow:4px 4px var(--lift);gap:12px!important;justify-content:flex-start}
+.gradio-container .form{border:0!important;box-shadow:none!important;background:transparent!important;gap:10px!important}
+.gradio-container .sheet .form>.block{padding:3px 0!important}
+.section{display:flex;align-items:center;gap:12px;font-size:20px;font-weight:800;letter-spacing:-.4px}
+.section b{font:900 16px Consolas,monospace;background:var(--pop);border:2px solid #181818;color:#151518;padding:4px 7px;border-radius:3px}
+#mergeform .section b{background:var(--accent)}
+#pair>.sheet:last-child .section b{background:#85dfbb}
+#equation{flex:0 0 auto!important;min-width:0!important}
+.formula{font:700 16px/30px Consolas,monospace;color:var(--soft)}
+.gradio-container .block label>span,.gradio-container .label-wrap>span{font-size:15px!important;font-weight:650!important}
+.gradio-container textarea,.gradio-container input{font-size:16px!important}
+.gradio-container .small-note p{font-size:14px!important;color:var(--soft)!important;line-height:1.5}
+.gradio-container .accordion{border:1.5px solid var(--line)!important;border-radius:5px!important}
+.gradio-container .label-wrap{padding:12px 14px!important}
+#actions{margin:4px 0;gap:14px}
+#actions button{min-height:48px}
+#log textarea,#recipe textarea{font:14px/1.5 Consolas,monospace!important}
+footer{display:none!important}
+@media(max-width:700px){.gradio-container{padding:14px 12px 35px!important}
+.gradio-container .sheet{padding:13px!important;min-width:0!important;flex-basis:100%!important}
+#mast>.block:first-child{min-width:100%!important}#equation{display:none!important}
+#actions button{min-width:100%!important}}
+
+html:has(body.dark),body.dark gradio-app,gradio-app:has(.dark){background:#18191c!important}
+.gradio-container [data-testid=block-info]{background:none!important;color:var(--ink)!important;font-size:15px!important;font-weight:650!important;padding:0!important}
+.gradio-container .html-container.padding{padding:0!important}
+#mast>.block:first-child,#mergeform .row:has(#equation)>.block:first-child{flex:1 1 200px!important;width:auto!important}
+#mast button{white-space:nowrap;min-width:205px!important}
+#workspace [role=tab]{color:var(--ink)!important;padding:9px 13px!important;font-weight:700!important;font-size:15px}
+#workspace [role=tab][aria-selected=true]{background:var(--accent)!important;color:#161519!important;border:2px solid #111!important;border-radius:4px;box-shadow:2px 2px var(--lift)}
+.gradio-container .label-wrap{padding:6px 10px!important}
+.gradio-container .block:has(> .label-wrap){border:1.5px solid var(--line)!important;padding:6px!important}
+#mergeform .block:has(> .label-wrap){border:0!important;padding:0!important}
+.gradio-container .sheet{padding:15px 18px!important;gap:7px!important}
+.gradio-container:has(#workspace){width:100%!important;max-width:1280px!important}
+
+#mergeform .row:has(#equation),#loghead{flex-wrap:nowrap!important;align-items:center}
+#equation{width:auto!important;flex:0 0 170px!important;text-align:right}
+#console{border:2px solid var(--line);border-radius:5px;background:var(--card);gap:0!important;padding:12px 16px}
+#loghead>.block{flex:1 1 0!important;min-width:0!important}
+#loghead .logtitle{font-size:17px;font-weight:750}
+#loghead button{font-size:14px!important;min-height:34px!important;flex:0 0 100px!important}
+#log,#log .block{padding:0!important}
+#log textarea{background:var(--field)!important;color:var(--ink)!important}
+.gradio-container input::placeholder,.gradio-container textarea::placeholder{color:var(--soft)!important;opacity:.85}
+.gradio-container input[type=checkbox]{border:1.5px solid var(--line)!important}
+.gradio-container .block:has(>.label-wrap){background:var(--card)}
+.gradio-container .wrap:has(>.wrap-inner),.gradio-container textarea{border-color:var(--line)!important}
+#workspace .tab-container{gap:4px;padding-bottom:5px}
+#workspace .tab-container button:hover{background:var(--pop);color:#161519!important;border-radius:4px}
+@media(max-width:700px){
+.gradio-container:has(#workspace){padding:8px 0 20px!important}
+.gradio-container .main,.gradio-container .wrap:has(>.contain){padding:12px!important}
+#mast{gap:9px!important}#mast button{min-width:160px!important;padding:8px!important;font-size:14px!important}
+#mast #lang{min-width:105px!important}
+#workspace [role=tab]{padding:7px!important;font-size:14px!important}
+#loghead{flex-wrap:wrap!important}#loghead>.block:nth-child(2){order:3;flex:1 1 100%!important}
+#loghead .logtitle{font-size:14px}
+#workspace .sheet{padding:12px!important}
+.section{font-size:18px}}
+
+@media screen and (max-width:700px){
+
+.contain:has(#mast){width:calc(100vw - 32px)!important;max-width:none!important;margin-left:calc(50% - 50vw + 16px)!important}
+#mast #lang{min-width:116px!important;width:116px!important}
+#mast #lang label{padding:7px!important}
+#mast{align-items:center!important}
+#mast button{flex:1 1 145px!important; min-width:155px!important}
+#workspace .label-wrap>span{text-align:left}
+#loghead{flex-wrap:wrap!important}
+#loghead>.block:nth-child(2){order:3;flex:1 1 100%!important}
+}
 """
+
+
+def panel(number, ru, en):
+    return gr.HTML(f'<div class="section"><b>{number}</b>{t(ru,en)}</div>')
+
+
+def mode_fields(mode):
+    return tuple(gr.update(visible=v) for v in (
+        mode in ("topk", "dare", "ties", "dare_ties"),
+        mode in ("dare", "dare_ties", "svd_delta"),
+        mode == "svd_delta", mode in ("ties", "dare_ties"), mode == "add"))
+
 
 DTYPES_UI = [(t("как у исходной модели", "same as the source"), "same"), ("bf16", "bf16"), ("fp16", "fp16"),
              ("fp32", "fp32")]
@@ -1076,21 +1204,17 @@ def build():
     copy_options = ({"buttons": ["copy"]} if "buttons" in _inspect.signature(gr.Textbox).parameters
                     else {"show_copy_button": True})
     columns = "column_count" if "column_count" in _inspect.signature(gr.Dataframe).parameters else "col_count"
-    with gr.Blocks(title="Anima Merger", **({} if STYLE_AT_LAUNCH else {"css": CSS, "theme": gr.themes.Soft()})) as ui:
-        with gr.Row():
-            gr.Markdown(f"## Anima Merger {VERSION} — " + t("мердж, LoRA, перенос 2B ↔ 2.9B, анализ",
-                                                             "merging, LoRA, 2B ↔ 2.9B porting, analysis"))
-            lang = gr.Radio([("English", "en"), ("Русский", "ru")], value=SET.get("lang", "en"),
-                            label="Language / Язык", elem_id="lang", scale=0)
-        with gr.Row():
-            models_dir = gr.Textbox(label=t("Папка с моделями", "Models folder"), value=SET["models_dir"], scale=4)
-            lora_dir = gr.Textbox(label=t("Папка с LoRA", "LoRA folder"), value=SET["lora_dir"], scale=4)
-            refresh = gr.Button(t("🔄 Обновить списки", "🔄 Refresh lists"), scale=1)
-        out_dir_tb = gr.Textbox(label=t("Папка вывода", "Output folder"), value=SET["out_dir"],
-                                info=t("Куда сохранять результаты. Если она на том же диске, что и модели, "
-                                       "файлы не придётся таскать между дисками. Запоминается.",
-                                       "Where results are saved. On the same drive as the models, big files don't "
-                                       "have to be copied between drives. Remembered."))
+    with gr.Blocks(title="Anima Merger", fill_width=True, **({} if STYLE_AT_LAUNCH else {"css": CSS, "theme": gr.themes.Soft()})) as ui:
+        with gr.Row(elem_id="mast"):
+            gr.HTML(f'<div class="brand">{LOGO}AnimaMerger <small>v{VERSION}</small></div>')
+            lang = gr.Radio([("EN", "en"), ("RU", "ru")], value=SET.get("lang", "en"),
+                            show_label=False, container=False, elem_id="lang", scale=0, min_width=109)
+            refresh = gr.Button(t("↻  Обновить списки", "↻  Refresh files"), scale=0, min_width=180)
+        with gr.Accordion(t("Папки моделей, LoRA и результатов", "Model, LoRA and output folders"), open=False):
+            with gr.Row():
+                models_dir = gr.Textbox(label=t("Модели", "Models"), value=SET["models_dir"])
+                lora_dir = gr.Textbox(label="LoRA", value=SET["lora_dir"])
+                out_dir_tb = gr.Textbox(label=t("Результаты", "Output"), value=SET["out_dir"])
 
         dds, ldds, mdds, mlds = [], [], [], []
 
@@ -1124,50 +1248,53 @@ def build():
             b = gr.Button(t("Найти базу по имени", "Guess the base by name"), size="sm")
             b.click(g, [models_sel, models_dir], target)
 
-        with gr.Tabs():
-            # ---------------- merge
-            with gr.Tab(t("Мердж / замена базы", "Merge / rebase")):
-                gr.Markdown(t("**A + (B − C) × M** — модели одной архитектуры.  "
-                              "Для замены базы: A = новая база, B = файнтюн, C = старая база, M = 1.",
-                              "**A + (B − C) × M** — models of the same architecture.  "
-                              "To rebase: A = new base, B = fine-tune, C = old base, M = 1."),
-                            elem_classes="small-note")
-                with gr.Row():
-                    mA = model_dd(t("A — к чему добавляем", "A — add to"), t("для rebase: новая база", "rebase: the new base"))
-                    mB = model_dd(t("B — откуда берём дельту", "B — take the delta from"), t("файнтюн", "fine-tune"))
-                    mC = model_dd(t("C — база, от которой обучалась B", "C — the base B was trained from"))
-                with gr.Accordion(t("Подобрать базу C для модели B", "Find a base C for model B"), open=False):
-                    parent_state = gr.State(None)
-                    gr.Markdown(t("Ближайшая модель может быть потомком или соседним чекпоинтом. Отрыв — отношение расстояний второго и первого кандидатов.",
-                                  "The nearest model may be a descendant or sibling checkpoint. Gap is the second distance divided by the first."))
-                    parent_pool = models_multi(t("Кандидаты для C", "Candidates for C"),
-                                               t("Пусто — вся папка моделей с подпапками.",
-                                                 "Leave empty to search the entire models folder recursively."))
+        with gr.Tabs(elem_id="workspace"):
+            with gr.Tab(t("Мердж", "Merge")):
+                with gr.Column(elem_classes="sheet", elem_id="mergeform"):
                     with gr.Row():
-                        parent_exact = gr.Checkbox(value=False, label=t("Точно, без профилей", "Exact, bypass profiles"))
-                        parent_go = gr.Button(t("Сравнить с B", "Compare with B"))
-                    parent_summary = gr.Textbox(label=t("Результат поиска", "Search result"), interactive=False)
-                    parent_table = gr.Dataframe(headers=t(["№", "Файл", "Расстояние, %", "Совпало тензоров"],
-                                                           ["#", "File", "Distance, %", "Matching tensors"]),
-                                                datatype=["number", "str", "str", "str"], interactive=False)
+                        panel("01", "Исходные модели", "Source models")
+                        formula = gr.HTML('<div class="formula">A + (B − C) × M</div>', elem_id="equation")
                     with gr.Row():
-                        parent_pick = gr.Dropdown(choices=[], interactive=True, label=t("Кандидат", "Candidate"), scale=4)
-                        parent_apply = gr.Button(t("Подставить в C", "Use for C"), scale=1)
-                with gr.Row():
-                    m_ms = gr.Textbox(label=t("M (можно несколько: 0.3, 0.5, 0.7)", "M (several allowed: 0.3, 0.5, 0.7)"),
-                                      value="1.0")
-                    m_name = gr.Textbox(label=t("Имя выходного файла (пусто = автоматически)", "Output file name (empty = automatic)"))
-                    m_dtype = gr.Dropdown(DTYPES_UI, value="same", label=t("Тип сохранения", "Save as"))
-                with gr.Row():
-                    m_mode = gr.Dropdown(MODES_UI, value="add", label=t("Как добавлять дельту", "How to add the delta"),
-                                         info=t("topk — тащит концепты без «шума» донора; ortho — меньше ломает стиль A",
-                                                "topk — takes concepts without the donor's 'noise'; ortho — breaks A's style less"))
-                    m_dens = gr.Slider(0.02, 1, value=0.2, step=0.01, label=t("topk/dare/ties/dare_ties: доля дельты", "topk/dare/ties/dare_ties: delta share"),
-                                       info=t("0.1–0.3 — обычно", "0.1–0.3 is typical"))
-                    m_seed = gr.Number(label=t("DARE / DARE-TIES / SVD · сид", "DARE / DARE-TIES / SVD · seed"), value=0, precision=0)
-                    m_rank = gr.Slider(1, 512, value=64, step=1, label=t("SVD Delta · ранг", "SVD Delta · rank"))
-                gr.Markdown(t("**TIES / DARE-TIES** требуют общей базы C. Для матриц M=1 даёт согласованный результат, M=0 сохраняет A.",
-                              "**TIES / DARE-TIES** require a shared base C. For matrices M=1 gives consensus, M=0 keeps A."))
+                        mA = model_dd(t("A   /   Основная модель", "A   /   Main model"))
+                        mB = model_dd(t("B   /   Файнтюн", "B   /   Fine-tune"))
+                        mC = model_dd(t("C   /   База модели B", "C   /   Base of B"))
+                    with gr.Accordion(t("Подобрать базу C для модели B", "Find a base C for model B"), open=False):
+                        parent_state = gr.State(None)
+                        gr.Markdown(t("Ближайшая модель может быть потомком или соседним чекпоинтом. Отрыв — отношение расстояний второго и первого кандидатов.",
+                                      "The nearest model may be a descendant or sibling checkpoint. Gap is the second distance divided by the first."))
+                        parent_pool = models_multi(t("Кандидаты для C", "Candidates for C"),
+                                                   t("Пусто — вся папка моделей с подпапками.",
+                                                     "Leave empty to search the entire models folder recursively."))
+                        with gr.Row():
+                            parent_exact = gr.Checkbox(value=False, label=t("Точно, без профилей", "Exact, bypass profiles"))
+                            parent_go = gr.Button(t("Сравнить с B", "Compare with B"))
+                        parent_summary = gr.Textbox(label=t("Результат поиска", "Search result"), interactive=False)
+                        parent_table = gr.Dataframe(headers=t(["№", "Файл", "Расстояние, %", "Совпало тензоров"],
+                                                               ["#", "File", "Distance, %", "Matching tensors"]),
+                                                    datatype=["number", "str", "str", "str"], interactive=False)
+                        with gr.Row():
+                            parent_pick = gr.Dropdown(choices=[], interactive=True, label=t("Кандидат", "Candidate"), scale=4)
+                            parent_apply = gr.Button(t("Подставить в C", "Use for C"), scale=1)
+                with gr.Row(equal_height=True, elem_id="pair"):
+                    with gr.Column(elem_classes="sheet", min_width=310):
+                        panel("02", "Смешивание", "Blending")
+                        with gr.Row():
+                            m_mode = gr.Dropdown(MODES_UI, value="add", label=t("Метод", "Method"), elem_id="method", scale=3)
+                            m_ms = gr.Textbox(label=t("Множитель M", "Multiplier M"), value="1.0", scale=2, min_width=130)
+                        gr.Markdown(t("Для сетки укажите несколько M через запятую, например **0.3, 0.5, 0.7**.",
+                                      "For a grid, enter several values such as **0.3, 0.5, 0.7**."), elem_classes="small-note")
+                        m_dens = gr.Slider(0.02, 1, value=0.2, step=0.01, label=t("Плотность", "Density"), visible=False, elem_id="density")
+                        m_seed = gr.Number(label=t("Сид", "Seed"), value=0, precision=0, visible=False)
+                        m_rank = gr.Slider(1, 512, value=64, step=1, label=t("Ранг SVD", "SVD rank"), visible=False, elem_id="rank")
+                        ties_note = gr.Markdown(t("Для TIES нужна общая база C. При M = 1 используется согласованная дельта.",
+                                                  "TIES requires a shared base C. M = 1 uses the consensus delta."), visible=False)
+                        m_mode.change(mode_fields, m_mode, [m_dens, m_seed, m_rank, ties_note, formula], queue=False)
+                    with gr.Column(elem_classes="sheet", min_width=310):
+                        panel("03", "Результат", "Output")
+                        with gr.Row():
+                            m_name = gr.Textbox(label=t("Имя файла", "Filename"), placeholder=t("Автоматически", "Automatic"))
+                            m_dtype = gr.Dropdown(DTYPES_UI, value="same", label=t("Тип весов", "Weight dtype"))
+                        m_dry = gr.Checkbox(label=t("Пробный запуск без сохранения", "Dry run without saving"))
                 with gr.Accordion(t("Auto M · анализ блоков", "Auto M · block analysis"), open=False):
                     gr.Markdown(t("Выбери режим выше (кроме normdir). Плотность подбирается автоматически, ранг SVD задаёт верхнюю границу. M ограничен единицей. Применение сбросит deep и отдельный M для adaLN, вне блоков установит M = 0.",
                                   "Choose a mode above (except normdir). Density is automatic, SVD rank is a ceiling. M is capped at 1. Applying clears deep and the adaLN override, and sets non-block M to zero."))
@@ -1192,171 +1319,171 @@ def build():
                                        placeholder="0-9:0.5,30-39:1.2")
                     m_deep = gr.Textbox(label=t("Точные правила по блокам и слоям", "Exact rules per block and layer"), lines=2,
                                         placeholder="0, L16-L27:mlp.layer1 mlp.layer2:{M}, adapter:*:0", info=DEEP_INFO)
-                with gr.Row():
-                    m_dry = gr.Checkbox(label=t("Пробный прогон (не сохранять)", "Dry run (don't save)"))
+                with gr.Row(elem_id="actions"):
                     m_estimate = gr.Button(t("Оценить RAM и диск", "Estimate RAM and disk"))
-                    m_check = gr.Button(t("Проверить без записи", "Check without saving"))
-                    m_go = gr.Button(t("▶ Смержить", "▶ Merge"), variant="primary")
+                    m_check = gr.Button(t("Проверить без записи", "Preflight"))
+                    m_go = gr.Button(t("Запустить мердж   →", "Start merge   →"), variant="primary", elem_id="runmerge")
 
-            # ---------------- bake
-            with gr.Tab(t("Вшить LoRA", "Bake LoRA")):
-                gr.Markdown(t("Вшивает одну или несколько LoRA / LoHa / LoKr / DoRA в модель. Понимает форматы kohya, "
-                              "diffusion-pipe, ComfyUI. LoRA от 2B на модели 2.9B (и наоборот) раскладывается "
-                              "по официальной схеме расширения.",
-                              "Bakes one or more LoRA / LoHa / LoKr / DoRA into a model. Understands kohya, diffusion-pipe "
-                              "and ComfyUI formats. A 2B LoRA on a 2.9B model (and back) is mapped by the official "
-                              "expansion layout."), elem_classes="small-note")
-                bM = model_dd(t("Модель", "Model"))
-                with gr.Row():
-                    b_pick = gr.Dropdown(label=t("LoRA из папки", "LoRA from the folder"), choices=scan_files(SET["lora_dir"]), value=None,
-                                         allow_custom_value=True, filterable=True, scale=4)
-                    ldds.append(b_pick)
-                    b_str = gr.Number(label=t("Сила", "Strength"), value=1.0, scale=1)
-                    b_add = gr.Button(t("➕ Добавить", "➕ Add"), scale=1)
-                b_rows = gr.Dataframe(headers=[t("LoRA (путь или имя в папке LoRA)", "LoRA (path or name in the LoRA folder)"),
-                                               t("Сила", "Strength")],
-                                      datatype=["str", "number"], value=[["", 1.0]],
-                                      **{columns: (2, "fixed")}, interactive=True, label=t("Список LoRA", "LoRA list"))
-                b_source = source_selector()
-                with gr.Row():
-                    b_cap = gr.Slider(0, 0.3, value=0, step=0.01, label=t("Ограничитель изменения слоя", "Layer change limiter"),
-                                      info=t("0 = выкл. 0.03–0.08 — защита от «пережарки», когда вшиваешь несколько LoRA",
-                                             "0 = off. 0.03–0.08 protects from over-baking when baking several LoRAs"))
-                    b_mins = gr.Slider(0, 1, value=0, step=0.05,
-                                       label=t("LoRA 2B → модель 2.9B: доля для вставленных блоков",
-                                               "2B LoRA → 2.9B model: share for inserted blocks"),
-                                       info=t("0 = не трогать вставленные блоки", "0 = leave the inserted blocks alone"))
-                b_deep = gr.Textbox(label=t("Множители по блокам и слоям", "Multipliers per block and layer"), lines=1,
-                                    placeholder="1, L00-L03:*:0.5, L20-L27:mlp:0, adapter:*:0",
-                                    info=t("Число в начале — общий множитель (1). Удобно, чтобы LoRA персонажа не тащила чужой стиль. ",
-                                           "A number first is the global multiplier (1). Handy to keep a character LoRA from dragging in its style. ")
-                                    + DEEP_INFO)
-                with gr.Accordion(t("Конфликты LoRA и автобаланс", "LoRA conflicts and auto balance"), open=False):
-                    bal_state = gr.State(None)
-                    gr.Markdown(t("Оценка для текущего списка до сетки силы и округления. Знак сохраняется, сила может только уменьшиться по модулю.",
-                                  "Estimates use the current list before grid scaling and casting. Signs stay fixed and strengths can only decrease in magnitude."))
-                    with gr.Row():
-                        bal_target = gr.Slider(0.1, 25, value=2, step=0.1,
-                                               label=t("Предел изменения весов, %", "Weight change limit, %"))
-                        bal_priority = gr.Textbox(label=t("Приоритеты по порядку строк", "Priorities in row order"),
-                                                  placeholder="2, 1, 1", info=t("Пусто = поровну", "Blank = equal"))
-                    bal_go = gr.Button(t("Сравнить и рассчитать", "Compare and calculate"))
-                    bal_summary = gr.Textbox(label=t("Прогноз", "Estimate"), interactive=False)
-                    bal_rows = gr.Dataframe(headers=t(["№", "LoRA", "Тензоры", "Сила", "Вклад, %", "Предложение"],
-                                                       ["#", "LoRA", "Tensors", "Strength", "Impact, %", "Suggested"]),
-                                            datatype=["number", "str"] + ["number"] * 4, interactive=False)
-                    gr.Markdown(t("Косинус по общим тензорам до ограничителя. −1 — противоположные изменения, +1 — совпадающие, прочерк — нет пересечения.",
-                                  "Cosine on shared tensors before clipping. −1 means opposite, +1 aligned, a dash means no overlap."))
-                    bal_pairs = gr.Dataframe(headers=t(["№ A", "№ B", "Общих", "Противоположных", "Косинус", "Наибольший конфликт"],
-                                                        ["# A", "# B", "Shared", "Opposing", "Cosine", "Strongest conflict"]),
-                                             datatype=["number"] * 4 + ["str", "str"], interactive=False)
-                    bal_apply = gr.Button(t("Перенести силы в список", "Apply strengths to list"))
-                with gr.Row():
-                    b_grid = gr.Textbox(label=t("Сетка общей силы (необязательно)", "Global strength grid (optional)"),
-                                        placeholder="0.6, 0.8, 1.0",
-                                        info=t("Умножает силу всех LoRA; сохранит по файлу на значение",
-                                               "Multiplies all LoRA strengths; saves one file per value"))
-                    b_name = gr.Textbox(label=t("Имя выходного файла (пусто = автоматически)", "Output file name (empty = automatic)"))
-                    b_dtype = gr.Dropdown(DTYPES_UI, value="same", label=t("Тип сохранения", "Save as"))
-                with gr.Row():
-                    b_dry = gr.Checkbox(label=t("Пробный прогон (только проверить, что LoRA ложится)",
-                                                "Dry run (only check that the LoRA fits)"))
-                    b_go = gr.Button(t("▶ Вшить", "▶ Bake"), variant="primary")
+            with gr.Tab("LoRA"):
+                with gr.Tabs():
+                    with gr.Tab(t("Вшить LoRA", "Bake LoRA")):
+                        gr.Markdown(t("Вшивает одну или несколько LoRA / LoHa / LoKr / DoRA в модель. Понимает форматы kohya, "
+                                      "diffusion-pipe, ComfyUI. LoRA от 2B на модели 2.9B (и наоборот) раскладывается "
+                                      "по официальной схеме расширения.",
+                                      "Bakes one or more LoRA / LoHa / LoKr / DoRA into a model. Understands kohya, diffusion-pipe "
+                                      "and ComfyUI formats. A 2B LoRA on a 2.9B model (and back) is mapped by the official "
+                                      "expansion layout."), elem_classes="small-note")
+                        bM = model_dd(t("Модель", "Model"))
+                        with gr.Row():
+                            b_pick = gr.Dropdown(label=t("LoRA из папки", "LoRA from the folder"), choices=scan_files(SET["lora_dir"]), value=None,
+                                                 allow_custom_value=True, filterable=True, scale=4)
+                            ldds.append(b_pick)
+                            b_str = gr.Number(label=t("Сила", "Strength"), value=1.0, scale=1)
+                            b_add = gr.Button(t("➕ Добавить", "➕ Add"), scale=1)
+                        b_rows = gr.Dataframe(headers=[t("LoRA (путь или имя в папке LoRA)", "LoRA (path or name in the LoRA folder)"),
+                                                       t("Сила", "Strength")],
+                                              datatype=["str", "number"], value=[["", 1.0]],
+                                              **{columns: (2, "fixed")}, interactive=True, label=t("Список LoRA", "LoRA list"))
+                        b_source = source_selector()
+                        with gr.Row():
+                            b_cap = gr.Slider(0, 0.3, value=0, step=0.01, label=t("Ограничитель изменения слоя", "Layer change limiter"),
+                                              info=t("0 = выкл. 0.03–0.08 — защита от «пережарки», когда вшиваешь несколько LoRA",
+                                                     "0 = off. 0.03–0.08 protects from over-baking when baking several LoRAs"))
+                            b_mins = gr.Slider(0, 1, value=0, step=0.05,
+                                               label=t("LoRA 2B → модель 2.9B: доля для вставленных блоков",
+                                                       "2B LoRA → 2.9B model: share for inserted blocks"),
+                                               info=t("0 = не трогать вставленные блоки", "0 = leave the inserted blocks alone"))
+                        b_deep = gr.Textbox(label=t("Множители по блокам и слоям", "Multipliers per block and layer"), lines=1,
+                                            placeholder="1, L00-L03:*:0.5, L20-L27:mlp:0, adapter:*:0",
+                                            info=t("Число в начале — общий множитель (1). Удобно, чтобы LoRA персонажа не тащила чужой стиль. ",
+                                                   "A number first is the global multiplier (1). Handy to keep a character LoRA from dragging in its style. ")
+                                            + DEEP_INFO)
+                        with gr.Accordion(t("Конфликты LoRA и автобаланс", "LoRA conflicts and auto balance"), open=False):
+                            bal_state = gr.State(None)
+                            gr.Markdown(t("Оценка для текущего списка до сетки силы и округления. Знак сохраняется, сила может только уменьшиться по модулю.",
+                                          "Estimates use the current list before grid scaling and casting. Signs stay fixed and strengths can only decrease in magnitude."))
+                            with gr.Row():
+                                bal_target = gr.Slider(0.1, 25, value=2, step=0.1,
+                                                       label=t("Предел изменения весов, %", "Weight change limit, %"))
+                                bal_priority = gr.Textbox(label=t("Приоритеты по порядку строк", "Priorities in row order"),
+                                                          placeholder="2, 1, 1", info=t("Пусто = поровну", "Blank = equal"))
+                            bal_go = gr.Button(t("Сравнить и рассчитать", "Compare and calculate"))
+                            bal_summary = gr.Textbox(label=t("Прогноз", "Estimate"), interactive=False)
+                            bal_rows = gr.Dataframe(headers=t(["№", "LoRA", "Тензоры", "Сила", "Вклад, %", "Предложение"],
+                                                               ["#", "LoRA", "Tensors", "Strength", "Impact, %", "Suggested"]),
+                                                    datatype=["number", "str"] + ["number"] * 4, interactive=False)
+                            gr.Markdown(t("Косинус по общим тензорам до ограничителя. −1 — противоположные изменения, +1 — совпадающие, прочерк — нет пересечения.",
+                                          "Cosine on shared tensors before clipping. −1 means opposite, +1 aligned, a dash means no overlap."))
+                            bal_pairs = gr.Dataframe(headers=t(["№ A", "№ B", "Общих", "Противоположных", "Косинус", "Наибольший конфликт"],
+                                                                ["# A", "# B", "Shared", "Opposing", "Cosine", "Strongest conflict"]),
+                                                     datatype=["number"] * 4 + ["str", "str"], interactive=False)
+                            bal_apply = gr.Button(t("Перенести силы в список", "Apply strengths to list"))
+                        with gr.Row():
+                            b_grid = gr.Textbox(label=t("Сетка общей силы (необязательно)", "Global strength grid (optional)"),
+                                                placeholder="0.6, 0.8, 1.0",
+                                                info=t("Умножает силу всех LoRA; сохранит по файлу на значение",
+                                                       "Multiplies all LoRA strengths; saves one file per value"))
+                            b_name = gr.Textbox(label=t("Имя выходного файла (пусто = автоматически)", "Output file name (empty = automatic)"))
+                            b_dtype = gr.Dropdown(DTYPES_UI, value="same", label=t("Тип сохранения", "Save as"))
+                        with gr.Row():
+                            b_dry = gr.Checkbox(label=t("Пробный прогон (только проверить, что LoRA ложится)",
+                                                        "Dry run (only check that the LoRA fits)"))
+                            b_go = gr.Button(t("▶ Вшить", "▶ Bake"), variant="primary")
 
-            # ---------------- extract
-            with gr.Tab(t("Извлечь LoRA", "Extract LoRA")):
-                gr.Markdown(t("Делает LoRA из разницы двух моделей (SVD). Например, модель со стилем = твой мердж, "
-                              "база = то, из чего он сделан. Результат сохраняется в папку LoRA.",
-                              "Makes a LoRA from the difference of two models (SVD). E.g. model with the style = your merge, "
-                              "base = what it was made from. The result goes to the LoRA folder."),
-                            elem_classes="small-note")
-                with gr.Row():
-                    xT = model_dd(t("Модель со стилем / концептами", "Model with the style / concepts"))
-                    xB = model_dd(t("База (что вычесть)", "Base (what to subtract)"))
-                with gr.Row():
-                    x_rank = gr.Slider(4, 256, value=32, step=4, label=t("Ранг", "Rank"),
-                                       info=t("16–32 стиль, 64–128 если разница большая", "16–32 for a style, 64–128 for a big difference"))
-                    x_ra = gr.Number(label=t("Ранг для adaLN (0 = как общий)", "adaLN rank (0 = same)"), value=0, precision=0)
-                    x_dev = gr.Radio(["auto", "cuda", "cpu"], value="auto", label=t("Устройство", "Device"))
-                x_energy = gr.Slider(0, 100, step=1, value=0,
-                                     label=t("Адаптивный ранг · энергия SVD, %", "Adaptive rank · SVD energy, %"),
-                                     info=t("0 — фиксированный ранг. Иначе ранг выше задаёт предел. Оценка до обрезки.",
-                                            "0 keeps fixed rank. Otherwise the ranks above are limits. Measured before clipping."))
-                x_deep = gr.Textbox(label=t("Какие блоки/слои брать", "Which blocks/layers to take"), placeholder="1, L00-L03:*:0",
-                                    info=t("Пусто = все блоки. 0 у правила = не включать эти слои в LoRA",
-                                           "Empty = all blocks. 0 in a rule = leave those layers out"))
-                with gr.Row():
-                    x_nonb = gr.Checkbox(label=t("Включить адаптер и не-блочные слои", "Include the adapter and non-block layers"))
-                    x_clamp = gr.Number(label=t("Обрезка выбросов (квантиль, 0 = выкл, напр. 0.99)",
-                                                "Clip outliers (quantile, 0 = off, e.g. 0.99)"), value=0)
-                    x_dtype = gr.Dropdown(["bf16", "fp16", "fp32"], value="bf16", label=t("Тип сохранения", "Save as"))
-                x_name = gr.Textbox(label=t("Имя файла LoRA (пусто = автоматически)", "LoRA file name (empty = automatic)"))
-                with gr.Row():
-                    x_dry = gr.Checkbox(label=t("Пробный прогон (оценить точность без сохранения)", "Dry run (estimate accuracy, don't save)"))
-                    x_go = gr.Button(t("▶ Извлечь", "▶ Extract"), variant="primary")
+                    # ---------------- extract
+                    with gr.Tab(t("Извлечь LoRA", "Extract LoRA")):
+                        gr.Markdown(t("Делает LoRA из разницы двух моделей (SVD). Например, модель со стилем = твой мердж, "
+                                      "база = то, из чего он сделан. Результат сохраняется в папку LoRA.",
+                                      "Makes a LoRA from the difference of two models (SVD). E.g. model with the style = your merge, "
+                                      "base = what it was made from. The result goes to the LoRA folder."),
+                                    elem_classes="small-note")
+                        with gr.Row():
+                            xT = model_dd(t("Модель со стилем / концептами", "Model with the style / concepts"))
+                            xB = model_dd(t("База (что вычесть)", "Base (what to subtract)"))
+                        with gr.Row():
+                            x_rank = gr.Slider(4, 256, value=32, step=4, label=t("Ранг", "Rank"),
+                                               info=t("16–32 стиль, 64–128 если разница большая", "16–32 for a style, 64–128 for a big difference"))
+                            x_ra = gr.Number(label=t("Ранг для adaLN (0 = как общий)", "adaLN rank (0 = same)"), value=0, precision=0)
+                            x_dev = gr.Radio(["auto", "cuda", "cpu"], value="auto", label=t("Устройство", "Device"))
+                        x_energy = gr.Slider(0, 100, step=1, value=0,
+                                             label=t("Адаптивный ранг · энергия SVD, %", "Adaptive rank · SVD energy, %"),
+                                             info=t("0 — фиксированный ранг. Иначе ранг выше задаёт предел. Оценка до обрезки.",
+                                                    "0 keeps fixed rank. Otherwise the ranks above are limits. Measured before clipping."))
+                        x_deep = gr.Textbox(label=t("Какие блоки/слои брать", "Which blocks/layers to take"), placeholder="1, L00-L03:*:0",
+                                            info=t("Пусто = все блоки. 0 у правила = не включать эти слои в LoRA",
+                                                   "Empty = all blocks. 0 in a rule = leave those layers out"))
+                        with gr.Row():
+                            x_nonb = gr.Checkbox(label=t("Включить адаптер и не-блочные слои", "Include the adapter and non-block layers"))
+                            x_clamp = gr.Number(label=t("Обрезка выбросов (квантиль, 0 = выкл, напр. 0.99)",
+                                                        "Clip outliers (quantile, 0 = off, e.g. 0.99)"), value=0)
+                            x_dtype = gr.Dropdown(["bf16", "fp16", "fp32"], value="bf16", label=t("Тип сохранения", "Save as"))
+                        x_name = gr.Textbox(label=t("Имя файла LoRA (пусто = автоматически)", "LoRA file name (empty = automatic)"))
+                        with gr.Row():
+                            x_dry = gr.Checkbox(label=t("Пробный прогон (оценить точность без сохранения)", "Dry run (estimate accuracy, don't save)"))
+                            x_go = gr.Button(t("▶ Извлечь", "▶ Extract"), variant="primary")
 
-            # ---------------- merge LoRAs
-            with gr.Tab(t("Смешать LoRA", "Mix LoRAs")):
-                gr.Markdown(t("Смешивает несколько LoRA в одну, без модели. **concat** — точно, без потерь: ранг "
-                              "итоговой LoRA = сумма рангов. **svd** — сжимает смесь до заданного ранга (меньше файл, "
-                              "небольшая потеря точности, покажет её в логе). Правила по блокам позволяют, например, "
-                              "взять композицию от одной LoRA, а линию и фактуру от другой. Результат — в папку LoRA.",
-                              "Mixes several LoRAs into one, no model needed. **concat** — exact, lossless: the result's "
-                              "rank = sum of ranks. **svd** — compresses the mix to a chosen rank (smaller file, a small "
-                              "accuracy loss shown in the log). Block rules let you e.g. take composition from one LoRA "
-                              "and line and texture from another. The result goes to the LoRA folder."),
-                            elem_classes="small-note")
-                with gr.Row():
-                    j_pick = gr.Dropdown(label=t("LoRA из папки", "LoRA from the folder"), choices=scan_files(SET["lora_dir"]),
-                                         value=None, allow_custom_value=True, filterable=True, scale=4)
-                    ldds.append(j_pick)
-                    j_str = gr.Number(label=t("Сила", "Strength"), value=0.5, scale=1)
-                    j_add = gr.Button(t("➕ Добавить", "➕ Add"), scale=1)
-                j_rows = gr.Dataframe(headers=[t("LoRA (путь или имя в папке LoRA)", "LoRA (path or name in the LoRA folder)"),
-                                               t("Сила", "Strength")],
-                                      datatype=["str", "number"], value=[["", 0.5]],
-                                      **{columns: (2, "fixed")}, interactive=True, label=t("Список LoRA", "LoRA list"))
-                j_source = source_selector()
-                j_deep = gr.Textbox(label=t("Множители по блокам и слоям (для всех LoRA)", "Multipliers per block and layer (all LoRAs)"),
-                                    placeholder="1, L00-L13:*:0.5, adapter:*:0", info=DEEP_INFO)
-                with gr.Row():
-                    j_mode = gr.Radio([(t("авто (concat, если можно)", "auto (concat if possible)"), "auto"),
-                                       ("concat", "concat"), ("svd", "svd")], value="auto", label=t("Способ", "Method"))
-                    j_rank = gr.Slider(4, 256, value=64, step=4, label=t("svd: ранг результата", "svd: result rank"),
-                                       info=t("для двух LoRA ранга 32 — 64 без потерь", "for two rank-32 LoRAs, 64 is lossless"))
-                    j_dev = gr.Radio(["auto", "cuda", "cpu"], value="auto", label=t("Устройство", "Device"))
-                with gr.Row():
-                    j_name = gr.Textbox(label=t("Имя файла (пусто = автоматически)", "File name (empty = automatic)"))
-                    j_dtype = gr.Dropdown(["bf16", "fp16", "fp32"], value="bf16", label=t("Тип сохранения", "Save as"))
-                with gr.Row():
-                    j_dry = gr.Checkbox(label=t("Пробный прогон (не сохранять)", "Dry run (don't save)"))
-                    j_go = gr.Button(t("▶ Смешать", "▶ Mix"), variant="primary")
+                    # ---------------- merge LoRAs
+                    with gr.Tab(t("Смешать LoRA", "Mix LoRAs")):
+                        gr.Markdown(t("Смешивает несколько LoRA в одну, без модели. **concat** — точно, без потерь: ранг "
+                                      "итоговой LoRA = сумма рангов. **svd** — сжимает смесь до заданного ранга (меньше файл, "
+                                      "небольшая потеря точности, покажет её в логе). Правила по блокам позволяют, например, "
+                                      "взять композицию от одной LoRA, а линию и фактуру от другой. Результат — в папку LoRA.",
+                                      "Mixes several LoRAs into one, no model needed. **concat** — exact, lossless: the result's "
+                                      "rank = sum of ranks. **svd** — compresses the mix to a chosen rank (smaller file, a small "
+                                      "accuracy loss shown in the log). Block rules let you e.g. take composition from one LoRA "
+                                      "and line and texture from another. The result goes to the LoRA folder."),
+                                    elem_classes="small-note")
+                        with gr.Row():
+                            j_pick = gr.Dropdown(label=t("LoRA из папки", "LoRA from the folder"), choices=scan_files(SET["lora_dir"]),
+                                                 value=None, allow_custom_value=True, filterable=True, scale=4)
+                            ldds.append(j_pick)
+                            j_str = gr.Number(label=t("Сила", "Strength"), value=0.5, scale=1)
+                            j_add = gr.Button(t("➕ Добавить", "➕ Add"), scale=1)
+                        j_rows = gr.Dataframe(headers=[t("LoRA (путь или имя в папке LoRA)", "LoRA (path or name in the LoRA folder)"),
+                                                       t("Сила", "Strength")],
+                                              datatype=["str", "number"], value=[["", 0.5]],
+                                              **{columns: (2, "fixed")}, interactive=True, label=t("Список LoRA", "LoRA list"))
+                        j_source = source_selector()
+                        j_deep = gr.Textbox(label=t("Множители по блокам и слоям (для всех LoRA)", "Multipliers per block and layer (all LoRAs)"),
+                                            placeholder="1, L00-L13:*:0.5, adapter:*:0", info=DEEP_INFO)
+                        with gr.Row():
+                            j_mode = gr.Radio([(t("авто (concat, если можно)", "auto (concat if possible)"), "auto"),
+                                               ("concat", "concat"), ("svd", "svd")], value="auto", label=t("Способ", "Method"))
+                            j_rank = gr.Slider(4, 256, value=64, step=4, label=t("svd: ранг результата", "svd: result rank"),
+                                               info=t("для двух LoRA ранга 32 — 64 без потерь", "for two rank-32 LoRAs, 64 is lossless"))
+                            j_dev = gr.Radio(["auto", "cuda", "cpu"], value="auto", label=t("Устройство", "Device"))
+                        with gr.Row():
+                            j_name = gr.Textbox(label=t("Имя файла (пусто = автоматически)", "File name (empty = automatic)"))
+                            j_dtype = gr.Dropdown(["bf16", "fp16", "fp32"], value="bf16", label=t("Тип сохранения", "Save as"))
+                        with gr.Row():
+                            j_dry = gr.Checkbox(label=t("Пробный прогон (не сохранять)", "Dry run (don't save)"))
+                            j_go = gr.Button(t("▶ Смешать", "▶ Mix"), variant="primary")
 
-            # ---------------- convert LoRA
-            with gr.Tab(t("Конвертер LoRA 2B ↔ 2.9B", "LoRA converter 2B ↔ 2.9B")):
-                gr.Markdown(t("Перекладывает файл LoRA на другую архитектуру по официальной схеме расширения: "
-                              "блоки 2B встают на свои места в 2.9B. Получается обычная LoRA, которую можно подключать "
-                              "в любом интерфейсе без переходников. Исходники не меняются.",
-                              "Re-lays a LoRA file onto the other architecture by the official expansion layout: "
-                              "2B blocks go to their places in 2.9B. The result is a normal LoRA usable in any UI "
-                              "without adapters. Source files are not changed."), elem_classes="small-note")
-                with gr.Row():
-                    v_files = gr.Dropdown(label=t("LoRA", "LoRA"), choices=scan_files(SET["lora_dir"], "lora"),
-                                          multiselect=True, value=[], allow_custom_value=True, filterable=True, scale=3)
-                    mlds.append(v_files)
-                    v_folder = gr.Textbox(label=t("…или вся папка", "…or a whole folder"), scale=2)
-                v_source = source_selector()
-                with gr.Row():
-                    v_to = gr.Radio([(t("авто (в другую)", "auto (to the other one)"), "auto"), ("2B → 2.9B", "40"),
-                                     ("2.9B → 2B", "28")], value="auto", label=t("Направление", "Direction"))
-                    v_mins = gr.Slider(0, 1, value=0, step=0.05,
-                                       label=t("2B → 2.9B: копия во вставленные блоки", "2B → 2.9B: copy into inserted blocks"),
-                                       info=t("0 = вставленные блоки пустые (как при вшивании по умолчанию). 0.2–0.5 — "
-                                              "ослабленная копия соседнего блока", "0 = inserted blocks stay empty (like the bake default). "
-                                              "0.2–0.5 — a weakened copy of the neighbour block"))
-                v_out = gr.Textbox(label=t("Папка для результатов (пусто = рядом с исходником, суффикс _2.9B / _2B)",
-                                           "Output folder (empty = next to the source, suffix _2.9B / _2B)"))
-                v_go = gr.Button(t("▶ Сконвертировать", "▶ Convert"), variant="primary")
+                    # ---------------- convert LoRA
+                    with gr.Tab(t("Конвертер LoRA 2B ↔ 2.9B", "LoRA converter 2B ↔ 2.9B")):
+                        gr.Markdown(t("Перекладывает файл LoRA на другую архитектуру по официальной схеме расширения: "
+                                      "блоки 2B встают на свои места в 2.9B. Получается обычная LoRA, которую можно подключать "
+                                      "в любом интерфейсе без переходников. Исходники не меняются.",
+                                      "Re-lays a LoRA file onto the other architecture by the official expansion layout: "
+                                      "2B blocks go to their places in 2.9B. The result is a normal LoRA usable in any UI "
+                                      "without adapters. Source files are not changed."), elem_classes="small-note")
+                        with gr.Row():
+                            v_files = gr.Dropdown(label=t("LoRA", "LoRA"), choices=scan_files(SET["lora_dir"], "lora"),
+                                                  multiselect=True, value=[], allow_custom_value=True, filterable=True, scale=3)
+                            mlds.append(v_files)
+                            v_folder = gr.Textbox(label=t("…или вся папка", "…or a whole folder"), scale=2)
+                        v_source = source_selector()
+                        with gr.Row():
+                            v_to = gr.Radio([(t("авто (в другую)", "auto (to the other one)"), "auto"), ("2B → 2.9B", "40"),
+                                             ("2.9B → 2B", "28")], value="auto", label=t("Направление", "Direction"))
+                            v_mins = gr.Slider(0, 1, value=0, step=0.05,
+                                               label=t("2B → 2.9B: копия во вставленные блоки", "2B → 2.9B: copy into inserted blocks"),
+                                               info=t("0 = вставленные блоки пустые (как при вшивании по умолчанию). 0.2–0.5 — "
+                                                      "ослабленная копия соседнего блока", "0 = inserted blocks stay empty (like the bake default). "
+                                                      "0.2–0.5 — a weakened copy of the neighbour block"))
+                        v_out = gr.Textbox(label=t("Папка для результатов (пусто = рядом с исходником, суффикс _2.9B / _2B)",
+                                                   "Output folder (empty = next to the source, suffix _2.9B / _2B)"))
+                        v_go = gr.Button(t("▶ Сконвертировать", "▶ Convert"), variant="primary")
 
             # ---------------- analysis
             with gr.Tab(t("Анализ", "Analysis")):
@@ -1482,82 +1609,84 @@ def build():
                     r_run = gr.Button(t("▶ Выполнить рецепт", "▶ Run the recipe"), variant="primary")
 
             # ---------------- cross
-            with gr.Tab(t("Перенос 2B ↔ 2.9B", "Port 2B ↔ 2.9B")):
-                gr.Markdown(t("Переносит дельту файнтюна на модель другой архитектуры по карте блоков. "
-                              "Направление определяется автоматически.",
-                              "Ports a fine-tune's delta onto a model of the other architecture using a block map. "
-                              "The direction is detected automatically."), elem_classes="small-note")
-                with gr.Row():
-                    cT = model_dd(t("Target — модель другой архитектуры", "Target — a model of the other architecture"))
-                    cF = model_dd(t("Файнтюн, который переносим", "The fine-tune to port"))
-                    cFB = model_dd(t("База, от которой обучался файнтюн", "The base the fine-tune was trained from"))
-                with gr.Group():
-                    c_src = gr.Radio(["spec", "auto", "file"], value="spec", label=t("Источник карты блоков", "Block map source"),
-                                     info=t("spec — по схеме (official — опубликованная схема расширения); auto — по весам; file — готовая карта",
-                                            "spec — by a layout (official = the published expansion); auto — from the weights; file — a saved map"))
-                    with gr.Row():
-                        c_ref = model_dd(t("auto: эталонная база той же архитектуры, что target", "auto: a reference base of the target's architecture"),
-                                         t("нужна, если target — файнтюн, а не база", "needed if the target is a fine-tune, not a base"))
-                    with gr.Row():
-                        c_preset = gr.Dropdown(PRESETS_UI, value="official", label=t("spec: схема", "spec: layout"))
-                        c_ins = gr.Textbox(label=t("spec: свои позиции вставленных слоёв (0-based)", "spec: custom inserted positions (0-based)"),
-                                           placeholder=t("пусто = по выбранной схеме", "empty = by the chosen layout"))
-                        c_copy = gr.Radio(["prev", "next"], value="prev", label=t("spec (не official): копия какого соседа",
-                                                                                  "spec (not official): copy of which neighbour"))
-                    with gr.Row():
-                        c_map = gr.Dropdown(label=t("file: карта", "file: map"), choices=scan_maps(), value=None, allow_custom_value=True)
-                        c_save_map = gr.Checkbox(label=t("Сохранить использованную карту в maps/", "Save the used map to maps/"), value=True)
-                with gr.Row():
-                    c_mins = gr.Slider(0, 1, value=0.0, step=0.05, label=t("Вверх: доля дельты для вставленных слоёв",
-                                                                           "Up: delta share for inserted layers"),
-                                       info=t("0 = не трогать (безопасно), 0.2–0.5 = осторожно", "0 = leave alone (safe), 0.2–0.5 = careful"))
-                    c_isrc = gr.Radio(["copy", "prev", "next", "avg"], value="copy",
-                                      label=t("Вверх: чья дельта для вставленных слоёв", "Up: whose delta the inserted layers get"))
-                    c_fold = gr.Slider(0, 1, value=0.0, step=0.05,
-                                       label=t("Вниз: влить дельты вставленных слоёв в оригиналы", "Down: fold inserted-layer deltas into the originals"))
-                with gr.Row():
-                    c_ms = gr.Textbox(label=t("M (можно несколько: 0.3, 0.5, 0.7)", "M (several allowed: 0.3, 0.5, 0.7)"), value="0.8")
-                    c_name = gr.Textbox(label=t("Имя выходного файла (пусто = автоматически)", "Output file name (empty = automatic)"))
-                    c_dtype = gr.Dropdown(DTYPES_UI, value="same", label=t("Тип сохранения", "Save as"))
-                with gr.Accordion(t("Дополнительные множители", "More multipliers"), open=False):
-                    with gr.Row():
-                        c_adaln = gr.Number(label=t("M для adaLN (пусто = как M, 0 = оставить от target)",
-                                                    "M for adaLN (empty = as M, 0 = keep target)"), value=None)
-                        c_nonb = gr.Number(label=t("M для не-блочных весов (пусто = как M)", "M for non-block weights (empty = as M)"),
-                                           value=None)
-                    c_blk = gr.Textbox(label=t("Поблочные коэффициенты (× M), индексы target", "Per-block factors (× M), target indexes"),
-                                       placeholder="0-9:0.5,30-39:1.2")
-                    c_deep = gr.Textbox(label=t("Точные правила по блокам и слоям (индексы target)", "Exact rules per block and layer (target indexes)"),
-                                        lines=2, placeholder="0, L16-L27:mlp.layer1 mlp.layer2:{M}", info=DEEP_INFO)
-                with gr.Row():
-                    c_dry = gr.Checkbox(label=t("Пробный прогон (не сохранять)", "Dry run (don't save)"))
-                    c_go = gr.Button(t("▶ Перенести", "▶ Port"), variant="primary")
+            with gr.Tab(t("Перенос и карты", "Port & maps")):
+                with gr.Tabs():
+                    with gr.Tab(t("Перенос 2B ↔ 2.9B", "Port 2B ↔ 2.9B")):
+                        gr.Markdown(t("Переносит дельту файнтюна на модель другой архитектуры по карте блоков. "
+                                      "Направление определяется автоматически.",
+                                      "Ports a fine-tune's delta onto a model of the other architecture using a block map. "
+                                      "The direction is detected automatically."), elem_classes="small-note")
+                        with gr.Row():
+                            cT = model_dd(t("Target — модель другой архитектуры", "Target — a model of the other architecture"))
+                            cF = model_dd(t("Файнтюн, который переносим", "The fine-tune to port"))
+                            cFB = model_dd(t("База, от которой обучался файнтюн", "The base the fine-tune was trained from"))
+                        with gr.Group():
+                            c_src = gr.Radio(["spec", "auto", "file"], value="spec", label=t("Источник карты блоков", "Block map source"),
+                                             info=t("spec — по схеме (official — опубликованная схема расширения); auto — по весам; file — готовая карта",
+                                                    "spec — by a layout (official = the published expansion); auto — from the weights; file — a saved map"))
+                            with gr.Row():
+                                c_ref = model_dd(t("auto: эталонная база той же архитектуры, что target", "auto: a reference base of the target's architecture"),
+                                                 t("нужна, если target — файнтюн, а не база", "needed if the target is a fine-tune, not a base"))
+                            with gr.Row():
+                                c_preset = gr.Dropdown(PRESETS_UI, value="official", label=t("spec: схема", "spec: layout"))
+                                c_ins = gr.Textbox(label=t("spec: свои позиции вставленных слоёв (0-based)", "spec: custom inserted positions (0-based)"),
+                                                   placeholder=t("пусто = по выбранной схеме", "empty = by the chosen layout"))
+                                c_copy = gr.Radio(["prev", "next"], value="prev", label=t("spec (не official): копия какого соседа",
+                                                                                          "spec (not official): copy of which neighbour"))
+                            with gr.Row():
+                                c_map = gr.Dropdown(label=t("file: карта", "file: map"), choices=scan_maps(), value=None, allow_custom_value=True)
+                                c_save_map = gr.Checkbox(label=t("Сохранить использованную карту в maps/", "Save the used map to maps/"), value=True)
+                        with gr.Row():
+                            c_mins = gr.Slider(0, 1, value=0.0, step=0.05, label=t("Вверх: доля дельты для вставленных слоёв",
+                                                                                   "Up: delta share for inserted layers"),
+                                               info=t("0 = не трогать (безопасно), 0.2–0.5 = осторожно", "0 = leave alone (safe), 0.2–0.5 = careful"))
+                            c_isrc = gr.Radio(["copy", "prev", "next", "avg"], value="copy",
+                                              label=t("Вверх: чья дельта для вставленных слоёв", "Up: whose delta the inserted layers get"))
+                            c_fold = gr.Slider(0, 1, value=0.0, step=0.05,
+                                               label=t("Вниз: влить дельты вставленных слоёв в оригиналы", "Down: fold inserted-layer deltas into the originals"))
+                        with gr.Row():
+                            c_ms = gr.Textbox(label=t("M (можно несколько: 0.3, 0.5, 0.7)", "M (several allowed: 0.3, 0.5, 0.7)"), value="0.8")
+                            c_name = gr.Textbox(label=t("Имя выходного файла (пусто = автоматически)", "Output file name (empty = automatic)"))
+                            c_dtype = gr.Dropdown(DTYPES_UI, value="same", label=t("Тип сохранения", "Save as"))
+                        with gr.Accordion(t("Дополнительные множители", "More multipliers"), open=False):
+                            with gr.Row():
+                                c_adaln = gr.Number(label=t("M для adaLN (пусто = как M, 0 = оставить от target)",
+                                                            "M for adaLN (empty = as M, 0 = keep target)"), value=None)
+                                c_nonb = gr.Number(label=t("M для не-блочных весов (пусто = как M)", "M for non-block weights (empty = as M)"),
+                                                   value=None)
+                            c_blk = gr.Textbox(label=t("Поблочные коэффициенты (× M), индексы target", "Per-block factors (× M), target indexes"),
+                                               placeholder="0-9:0.5,30-39:1.2")
+                            c_deep = gr.Textbox(label=t("Точные правила по блокам и слоям (индексы target)", "Exact rules per block and layer (target indexes)"),
+                                                lines=2, placeholder="0, L16-L27:mlp.layer1 mlp.layer2:{M}", info=DEEP_INFO)
+                        with gr.Row():
+                            c_dry = gr.Checkbox(label=t("Пробный прогон (не сохранять)", "Dry run (don't save)"))
+                            c_go = gr.Button(t("▶ Перенести", "▶ Port"), variant="primary")
 
-            # ---------------- map
-            with gr.Tab(t("Карта блоков", "Block map")):
-                gr.Markdown(t("Построить карту 2B ↔ 2.9B и сохранить в `maps/`. compare считает карту по весам и сверяет её со схемой.",
-                              "Build a 2B ↔ 2.9B map and save it to `maps/`. compare computes the map from the weights "
-                              "and checks it against the layout."), elem_classes="small-note")
-                with gr.Row():
-                    pS = model_dd(t("База 2B (28 блоков)", "2B base (28 blocks)"))
-                    pL = model_dd(t("База 2.9B (40 блоков)", "2.9B base (40 blocks)"))
-                with gr.Row():
-                    p_src = gr.Radio(["auto", "spec", "compare"], value="compare", label=t("Источник", "Source"))
-                    p_keep = gr.Radio(["auto", "spec"], value="spec", label=t("compare: какую сохранить", "compare: which to keep"))
-                with gr.Row():
-                    p_preset = gr.Dropdown(PRESETS_UI, value="official", label=t("spec: схема", "spec: layout"))
-                    p_ins = gr.Textbox(label=t("spec: свои позиции (0-based)", "spec: custom positions (0-based)"),
-                                       placeholder=t("пусто = по выбранной схеме", "empty = by the chosen layout"))
-                p_name = gr.Textbox(label=t("Имя файла карты", "Map file name"), value="anima_map")
-                p_mgo = gr.Button(t("▶ Построить карту", "▶ Build the map"), variant="primary")
+                    # ---------------- map
+                    with gr.Tab(t("Карта блоков", "Block map")):
+                        gr.Markdown(t("Построить карту 2B ↔ 2.9B и сохранить в `maps/`. compare считает карту по весам и сверяет её со схемой.",
+                                      "Build a 2B ↔ 2.9B map and save it to `maps/`. compare computes the map from the weights "
+                                      "and checks it against the layout."), elem_classes="small-note")
+                        with gr.Row():
+                            pS = model_dd(t("База 2B (28 блоков)", "2B base (28 blocks)"))
+                            pL = model_dd(t("База 2.9B (40 блоков)", "2.9B base (40 blocks)"))
+                        with gr.Row():
+                            p_src = gr.Radio(["auto", "spec", "compare"], value="compare", label=t("Источник", "Source"))
+                            p_keep = gr.Radio(["auto", "spec"], value="spec", label=t("compare: какую сохранить", "compare: which to keep"))
+                        with gr.Row():
+                            p_preset = gr.Dropdown(PRESETS_UI, value="official", label=t("spec: схема", "spec: layout"))
+                            p_ins = gr.Textbox(label=t("spec: свои позиции (0-based)", "spec: custom positions (0-based)"),
+                                               placeholder=t("пусто = по выбранной схеме", "empty = by the chosen layout"))
+                        p_name = gr.Textbox(label=t("Имя файла карты", "Map file name"), value="anima_map")
+                        p_mgo = gr.Button(t("▶ Построить карту", "▶ Build the map"), variant="primary")
 
-            # ---------------- info
+                    # ---------------- info
             with gr.Tab(t("Инфо о модели", "Model info")):
                 iM = model_dd(t("Модель", "Model"))
                 i_go = gr.Button(t("▶ Показать структуру", "▶ Show structure"))
 
             # ---------------- expert
-            with gr.Tab(t("Очередь и история", "Queue and history")):
+            with gr.Tab(t("Очередь", "Queue")):
                 gr.Markdown(t("Один исполнитель. При равном приоритете первым идёт более раннее задание. "
                               "После перезапуска возобновляй held вручную. Прерванные задания не повторяются.",
                               "One worker, FIFO within each priority. Resume held jobs manually after restart. "
@@ -1587,11 +1716,13 @@ def build():
                 gr.Markdown(t("Карты: ", "Maps: ") + f"`{MAP_DIR}`  \n" + t("Отчёты: ", "Reports: ") + f"`{ROOT / 'reports'}`  \n"
                             + t("Настройки: ", "Settings: ") + f"`{SETTINGS_FILE}`", elem_classes="small-note")
 
-        with gr.Row():
-            stop_btn = gr.Button(t("■ Стоп", "■ Stop"), variant="stop", size="sm", scale=0)
-            prog = gr.HTML()
-        log = gr.Textbox(label=t("Лог", "Log"), lines=22, max_lines=40, autoscroll=True, elem_id="log",
-                         **copy_options)
+        with gr.Column(elem_id="console"):
+            with gr.Row(elem_id="loghead"):
+                gr.HTML('<div class="logtitle">' + t("Журнал операций", "Activity log") + '</div>')
+                prog = gr.HTML()
+                stop_btn = gr.Button(t("■  Стоп", "■  Stop"), variant="stop", size="sm", scale=0, min_width=100)
+            log = gr.Textbox(show_label=False, lines=3, max_lines=12, autoscroll=True, elem_id="log",
+                             **copy_options)
 
         # --- events
         def refresh_all(mdir, ldir, odir):
