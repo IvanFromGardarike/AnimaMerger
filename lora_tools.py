@@ -12,7 +12,7 @@ import torch
 from safetensors import safe_open
 
 from amutil import t, log, Progress, pick_device
-from anima_merger import (save_with_progress, Model, DTYPES, OFFICIAL_INSERTED, OFFICIAL_SMALL_TO_LARGE,
+from anima_merger import (output_specs, save_with_progress, Model, DTYPES, OFFICIAL_INSERTED, OFFICIAL_SMALL_TO_LARGE,
                           parse_deep, rule_value, adapter_value, warn_rule_overlap, save, cast)
 
 # Key endings of LoRA types -> (role)
@@ -237,7 +237,7 @@ def cmd_bake(args):
             return gen_factor
         return rule_value(deep, int(m.group(1)), m.group(2), gen_factor)
 
-    deltas = {}  # model key -> accumulated delta (float32)
+    plan = {}  # destination -> lazy references, never full-model FP32 deltas
     for spec in args.lora:
         path, _, strength = spec.rpartition(":")
         try:
@@ -282,28 +282,21 @@ def cmd_bake(args):
                     missed.append(name)
                 continue
             for k, coef in targets:
-                shape = M.shape(k)
-                try:
-                    d, kind = lora_delta(f, g, shape, base=(M.get(k) if "dora" in g else None))
-                except Exception as exc:
-                    raise SystemExit(f"{name} -> {k}: {exc}") from exc
-                if d is None:
+                kind = next((role for role in ("dora", "up", "h1a", "k1", "k1a", "diff") if role in g), None)
+                if kind is None:
                     bad += 1
                     break
+                kind = {"up": "lora", "h1a": "loha", "k1": "lokr", "k1a": "lokr", "diff": "full"}.get(kind, kind)
                 kinds[kind] = kinds.get(kind, 0) + 1
                 fac = strength * coef * rule_factor(k)
                 if fac == 0:
                     continue
-                d = d * fac
-                deltas[k] = d if k not in deltas else deltas[k] + d
+                plan.setdefault(k, []).append((f, g, name, fac, False))
                 ok += 1
                 if "diff_b" in g:
                     bk = k.removesuffix(".weight") + ".bias"
                     if bk in M.keys:
-                        db = f.get_tensor(g["diff_b"]).float() * fac
-                        if tuple(db.shape) != M.shape(bk):
-                            raise SystemExit(f"Bias shape mismatch: {bk}")
-                        deltas[bk] = db if bk not in deltas else deltas[bk] + db
+                        plan.setdefault(bk, []).append((f, g, name, fac, True))
         log(t(f"  легло на модель: {ok}   типы: {kinds or '-'}", f"  applied to the model: {ok}   types: {kinds or '-'}"))
         if te:
             log(t(f"  слоёв текстового энкодера: {te} — пропущены (в чекпоинте Anima его нет, LoRA на TE подключай отдельно)",
@@ -317,28 +310,46 @@ def cmd_bake(args):
             log(t("  ВНИМАНИЕ: ни один слой не подошёл. LoRA от другой архитектуры (SDXL/Flux/…)?",
                   "  WARNING: no layer matched. A LoRA for another architecture (SDXL/Flux/…)?"))
 
-    if not deltas:
+    if not plan:
         raise SystemExit(t("Нечего вшивать.", "Nothing to bake."))
 
-    out = {}
     capped = 0
     rels = []
-    prog = Progress(len(M.keys), t("Вшивание", "Baking"))
-    for k in M.keys:
-        prog.step()
+    def baked_tensor(k):
+        nonlocal capped
         x = M.get(k)
-        if k in deltas:
+        if k in plan:
             w = x.float()
-            d = deltas[k]
+            d = None
+            for src, group, module, factor, bias in plan[k]:
+                try:
+                    if bias:
+                        part = src.get_tensor(group["diff_b"]).float()
+                    else:
+                        part, _ = lora_delta(src, group, tuple(x.shape), base=x)
+                    if part is None or part.shape != x.shape:
+                        raise ValueError(f"Expected shape {tuple(x.shape)}")
+                except Exception as exc:
+                    raise SystemExit(f"{module} -> {k}: {exc}") from exc
+                d = part * factor if d is None else d.add_(part, alpha=factor)
             rel = float(d.norm() / (w.norm() + 1e-12))
             if args.cap and rel > args.cap:
                 d = d * (args.cap / rel)
                 capped += 1
                 rel = args.cap
             rels.append(rel)
-            out[k] = cast(w + d, x, args.save_dtype)
-        else:
-            out[k] = cast(x, x, args.save_dtype)
+            return cast(w + d, x, args.save_dtype)
+        return cast(x, x, args.save_dtype)
+
+    if args.dry_run:
+        prog = Progress(len(M.keys), t("Вшивание", "Baking"))
+        for key in M.keys:
+            baked_tensor(key)
+            prog.step()
+    else:
+        info = {"mode": "bake", "model": args.model, "loras": args.lora, "deep": args.deep,
+                "cap": args.cap, "m_inserted": args.m_inserted, "source_blocks": args.source_blocks}
+        save(output_specs(M, M.keys, args.save_dtype), args.out, M.metadata, info, read_tensor=baked_tensor)
     rels.sort()
     log(t(f"\nИзменено тензоров: {len(rels)}. Относительное изменение весов: "
           f"медиана {rels[len(rels) // 2]:.4f}, максимум {rels[-1]:.4f}",
@@ -352,11 +363,22 @@ def cmd_bake(args):
     if args.dry_run:
         log(t("dry-run: файл не сохранён.", "dry-run: nothing saved."))
         return
-    save(out, args.out, M.metadata, {"mode": "bake", "model": args.model, "loras": args.lora,
-                                     "deep": args.deep, "cap": args.cap, "m_inserted": args.m_inserted})
+
+
+def energy_rank(singular, total, cap, target):
+    """Smallest available rank meeting a fraction of the full delta energy."""
+    cumulative = singular[:cap].double().square().cumsum(0)
+    index = torch.searchsorted(cumulative, total * target).item()
+    return min(cap, index + 1)
 
 
 def cmd_extract(args):
+    energy = getattr(args, "energy", None)
+    if energy is not None and not 0 < energy <= 1:
+        raise SystemExit("0 < energy <= 1")
+    if args.rank < 1 or args.rank_adaln < 0:
+        raise SystemExit("rank >= 1, rank-adaln >= 0")
+    ranks = []
     T = Model(args.tuned, "tuned")
     B = Model(args.base, "base")
     T.describe()
@@ -408,6 +430,9 @@ def cmd_extract(args):
             Vh = V.T
         except Exception:
             U, S, Vh = torch.linalg.svd(d.cpu(), full_matrices=False)
+        if energy is not None:
+            r = energy_rank(S, total, r, energy)
+        ranks.append(r)
         kept_energy.append(min(1.0, float((S[:r] ** 2).sum()) / max(total, 1e-20)))
         U, S, Vh = U[:, :r], S[:r], Vh[:r]
         sq = S.sqrt()
@@ -428,6 +453,10 @@ def cmd_extract(args):
         n += 1
     if not out:
         raise SystemExit(t("Модели почти одинаковые — нечего извлекать.", "The models are almost identical — nothing to extract."))
+    if energy is not None:
+        misses = sum(x + 1e-6 < energy for x in kept_energy)
+        log(t(f"Ранги {min(ranks)}–{max(ranks)}. Ниже цели до обрезки: {misses}/{n}.",
+              f"Ranks {min(ranks)}–{max(ranks)}. Below target before clipping: {misses}/{n}."))
     kept_energy.sort()
     log(t(f"\nСлоёв в LoRA: {n}, пропущено почти без изменений: {skipped}",
           f"\nLayers in the LoRA: {n}, skipped as almost unchanged: {skipped}"))
@@ -442,9 +471,9 @@ def cmd_extract(args):
         log(t("dry-run: файл не сохранён.", "dry-run: nothing saved."))
         return
     md = {"anima_merger": json.dumps({"mode": "extract", "tuned": args.tuned, "base": args.base,
-                                      "rank": args.rank, "deep": args.deep}, ensure_ascii=False),
+                                      "rank": args.rank, "energy": energy, "deep": args.deep}, ensure_ascii=False),
           "anima_blocks": str(T.num_blocks),
-          "ss_network_dim": str(args.rank), "ss_network_alpha": str(args.rank)}
+          "ss_network_dim": str(max(ranks)), "ss_network_alpha": str(max(ranks))}
     log(t(f"\nСохраняю {args.out}...", f"\nSaving {args.out}..."))
     save_with_progress(out, args.out, md)
     log(t("Готово.", "Done."))
@@ -832,6 +861,8 @@ def add_parsers(sub):
     p.add_argument("--device", default="auto")
     p.add_argument("--save-dtype", choices=list(DTYPES), default="bf16")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--energy", type=float, help=t("Доля энергии SVD (0–1), ранг задаёт потолок",
+                                                  "SVD energy fraction (0–1), rank is the ceiling"))
     p.set_defaults(func=cmd_extract)
 
     p = sub.add_parser("lora-convert", help=t("сконвертировать LoRA 2B <-> 2.9B (файл в файл)",
