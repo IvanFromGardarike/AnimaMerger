@@ -10,6 +10,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 import anima_merger as merger
+import merge_core as core
 import lora_tools as lt
 from amutil import check_outputs, read_header, read_lineage, lineage_metadata
 
@@ -229,7 +230,7 @@ class MergerTests(unittest.TestCase):
 
     def test_grid_svd_reuses_decomposition(self):
         args = self.merge_inputs() + ["--mode", "svd_delta", "--svd-rank", "1"]
-        with patch.object(merger, "svd_delta", wraps=merger.svd_delta) as svd:
+        with patch.object(core, "svd_delta", wraps=core.svd_delta) as svd:
             self.cli(args + ["--grid", "1", str(self.out), "--grid", ".5", str(self.root / "other")])
             self.assertEqual(svd.call_count, 3)
         with self.assertRaises(SystemExit):
@@ -350,6 +351,37 @@ class MergerTests(unittest.TestCase):
         rows, partial = read_lineage({"anima_lineage": lineage_metadata(many)})
         self.assertTrue(partial)
         self.assertEqual(len(rows), 64)
+
+    def test_core_tensor_stream_without_files(self):
+        a, b, c = torch.ones(3, 3), torch.eye(3), torch.zeros(3, 3)
+        seen = []
+        engine = core.MergeEngine()
+        results = list(engine.merge(a, b, c, [0., .5, -1.], inspect=lambda *xs: seen.append(xs[-1])))
+        self.assertEqual(len(seen), 1)
+        for actual, expected in zip(results, [a, a + .5 * b, a - b]):
+            torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(a, torch.ones_like(a))
+
+    def test_core_rejects_bad_requests_without_exiting(self):
+        for opts in ({"mode": "bad"}, {"density": 0}, {"svd_rank": 0}):
+            with self.assertRaises(ValueError):
+                core.MergeEngine(**opts)
+        x = torch.eye(2)
+        with self.assertRaises(ValueError):
+            list(core.MergeEngine().merge(x, x, x[:1], [1.]))
+        with self.assertRaises(ValueError):
+            core.recommend_merge(None, None, 1, "normdir")
+
+    def test_core_auto_m_in_memory(self):
+        def source(value):
+            tensor = torch.full((2, 2), value)
+            return SimpleNamespace(blocks={0: {}}, shape=lambda key: tensor.shape, get=lambda key: tensor)
+        index = {("b", 0, "q.weight"): "q"}
+        steps = []
+        result = core.recommend_merge([source(10.), source(2.), source(1.)], [index] * 3,
+                                      1, on_step=lambda: steps.append(True))
+        self.assertAlmostEqual(result["m"], .1)
+        self.assertEqual(len(steps), 1)
 
     def test_grid_matches_individual_merges(self):
         common = self.merge_inputs() + ["--seed", "123", "--deep", "L01:*:{M}, L02:*:0.6"]
