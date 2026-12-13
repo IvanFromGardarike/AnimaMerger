@@ -23,6 +23,11 @@ class MergerTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime.cleanup)
+        queue = patch.object(app, "_queue", app.TaskQueue(Path(runtime.name) / "queue.json", app.execute_ticket))
+        queue.start()
+        self.addCleanup(queue.stop)
         self.out = self.root / "result.safetensors"
         settings = patch.dict(app.SET, out_dir=tmp.name, lora_dir=tmp.name, models_dir=tmp.name)
         settings.start()
@@ -670,15 +675,26 @@ class MergerTests(unittest.TestCase):
             jobs = list(app.do_bake("base", [["style", 1]], "", 0, 0, "x"*180, None, False, "0.5,1"))
         self.assertEqual(len({j[j.index("--out")+1] for j in jobs}), 2)
 
-    def test_lock_before_first_yield(self):
+    def test_queue_accepts_second_request(self):
+        import threading
+        gate = threading.Event()
+        order = []
+
+        def execute(ticket, publish):
+            order.append(ticket.record["id"])
+            self.assertTrue(gate.wait(5))
+            publish(("done", "", None))
+            return True
+
+        app._queue.execute = execute
         first = app.run_jobs([["info"]])
-        try:
-            next(first)
-            self.assertTrue(app._lock.locked())
-            self.assertEqual(len(list(app.run_jobs([["info"]]))), 1)
-        finally:
-            first.close()
-        self.assertFalse(app._lock.locked())
+        second = app.run_jobs([["info"]])
+        next(first)
+        next(second)
+        gate.set()
+        self.assertEqual(list(second)[-1][0], "done")
+        list(first)
+        self.assertEqual(order, [1, 2])
 
     def test_topk_ties(self):
         x = torch.ones(4, 4)
