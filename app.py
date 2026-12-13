@@ -356,12 +356,14 @@ def apply_recommendation(result, a, b, c, target, per_block):
 
 
 def do_merge(a, b, c, ms, m_adaln, m_nonblock, block_m, name, dtype, dry, out_pat, adaln_pat, deep,
-             mode, density, seed, preflight=False):
+             mode, density, seed, svd_rank=64, preflight=False):
     need((a, "A"), (b, "B"), (c, "C"))
     mode = (mode or "add").split()[0]
     values = parse_ms(ms)
     args = ["merge", "--a", a, "--b", b, "--c", c,
             "--mode", mode, "--density", str(density), "--seed", str(int(seed or 0))]
+    if mode == "svd_delta":
+        args += ["--svd-rank", str(int(svd_rank))]
     if preflight:
         args.append("--preflight")
     elif dry:
@@ -962,6 +964,9 @@ DTYPES_UI = [(t("как у исходной модели", "same as the source")
              ("fp32", "fp32")]
 MODES_UI = [(t("add — обычная дельта", "add — plain delta"), "add"),
             (t("topk — только самые сильные изменения", "topk — only the strongest changes"), "topk"),
+            (t("ties — согласование A−C и B−C", "ties — consensus of A−C and B−C"), "ties"),
+            (t("dare_ties — случайное прореживание и согласование", "dare_ties — random drop and consensus"), "dare_ties"),
+            (t("svd_delta — сжатие B−C", "svd_delta — low-rank B−C"), "svd_delta"),
             (t("dare — случайное прореживание", "dare — random drop"), "dare"),
             (t("ortho — без части, параллельной весам A", "ortho — without the part parallel to A's weights"), "ortho"),
             (t("ortho_delta — без того, что A уже взяла от C (без двойной дозы)",
@@ -1095,9 +1100,12 @@ def build():
                     m_mode = gr.Dropdown(MODES_UI, value="add", label=t("Как добавлять дельту", "How to add the delta"),
                                          info=t("topk — тащит концепты без «шума» донора; ortho — меньше ломает стиль A",
                                                 "topk — takes concepts without the donor's 'noise'; ortho — breaks A's style less"))
-                    m_dens = gr.Slider(0.02, 1, value=0.2, step=0.01, label=t("topk/dare: доля дельты", "topk/dare: delta share"),
+                    m_dens = gr.Slider(0.02, 1, value=0.2, step=0.01, label=t("topk/dare/ties/dare_ties: доля дельты", "topk/dare/ties/dare_ties: delta share"),
                                        info=t("0.1–0.3 — обычно", "0.1–0.3 is typical"))
-                    m_seed = gr.Number(label=t("dare: сид", "dare: seed"), value=0, precision=0)
+                    m_seed = gr.Number(label=t("DARE / DARE-TIES / SVD · сид", "DARE / DARE-TIES / SVD · seed"), value=0, precision=0)
+                    m_rank = gr.Slider(1, 512, value=64, step=1, label=t("SVD Delta · ранг", "SVD Delta · rank"))
+                gr.Markdown(t("**TIES / DARE-TIES** требуют общей базы C. Для матриц M=1 даёт согласованный результат, M=0 сохраняет A.",
+                              "**TIES / DARE-TIES** require a shared base C. For matrices M=1 gives consensus, M=0 keeps A."))
                 with gr.Accordion(t("Auto M · анализ блоков", "Auto M · block analysis"), open=False):
                     gr.Markdown(t("Оценка для Add по нормам весов. M ограничен единицей. Применение сбросит deep и отдельный M для adaLN, вне блоков установит M = 0.",
                                   "Add estimate from weight norms, capped at 1. Applying clears deep and the adaLN override, and sets non-block M to zero."))
@@ -1536,7 +1544,7 @@ def build():
         auto_apply.click(apply_recommendation, [auto_state, *auto_inputs, auto_blocks],
                          [m_ms, m_blk, m_mode, m_adaln, m_nonb, m_deep])
         merge_inputs = [mA, mB, mC, m_ms, m_adaln, m_nonb, m_blk, m_name, m_dtype, m_dry,
-                        e_out, e_adaln, m_deep, m_mode, m_dens, m_seed]
+                        e_out, e_adaln, m_deep, m_mode, m_dens, m_seed, m_rank]
         m_go.click(do_merge, merge_inputs, LP)
         m_check.click(preflight_merge, merge_inputs, LP)
         b_add.click(add_lora_row, [b_rows, b_pick, b_str], b_rows)

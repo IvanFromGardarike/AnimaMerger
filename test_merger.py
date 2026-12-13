@@ -205,6 +205,33 @@ class MergerTests(unittest.TestCase):
         with patch.object(sys, "argv", ["merger", *args]), patch.object(merger, "safe_print_setup"):
             merger.main()
 
+    def test_consensus_votes(self):
+        x = torch.tensor([[2., -4., 2., 0., -3.]])
+        y = torch.tensor([[4., 1., -2., 5., -1.]])
+        expected = torch.tensor([[3., -4., 0., 5., -2.]])
+        for mode in merger.CONSENSUS:
+            torch.testing.assert_close(merger.consensus_delta(x, y, mode, 1., None), expected)
+        torch.testing.assert_close(merger.consensus_delta(x, y, "ties", .2, None),
+                                   torch.tensor([[0., -4., 0., 5., 0.]]))
+
+    def test_svd_delta_rank_and_seed(self):
+        d = torch.diag(torch.tensor([4., 2., 1.]))
+        torch.testing.assert_close(merger.svd_delta(d, 1, 0), torch.diag(torch.tensor([4., 0., 0.])))
+        large = torch.randn(18, 12)
+        state = torch.get_rng_state()
+        out = merger.svd_delta(large, 2, 42)
+        self.assertTrue(torch.equal(state, torch.get_rng_state()))
+        torch.testing.assert_close(out, merger.svd_delta(large, 2, 42))
+        self.assertLessEqual(int(torch.linalg.matrix_rank(out)), 2)
+
+    def test_grid_svd_reuses_decomposition(self):
+        args = self.merge_inputs() + ["--mode", "svd_delta", "--svd-rank", "1"]
+        with patch.object(merger, "svd_delta", wraps=merger.svd_delta) as svd:
+            self.cli(args + ["--grid", "1", str(self.out), "--grid", ".5", str(self.root / "other")])
+            self.assertEqual(svd.call_count, 3)
+        with self.assertRaises(SystemExit):
+            self.cli(args + ["--svd-rank", "0", "--out", str(self.root / "invalid")])
+
     def test_grid_matches_individual_merges(self):
         common = self.merge_inputs() + ["--seed", "123", "--deep", "L01:*:{M}, L02:*:0.6"]
         for mode in merger.MODES:
