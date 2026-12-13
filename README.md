@@ -113,6 +113,14 @@ In `svd_delta`, A receives M times a low-rank approximation of B−C capped at `
 python anima_merger.py merge --a A.safetensors --b B.safetensors --c C.safetensors --mode ties --density 0.2 --m 0.5 --out ties.safetensors
 ```
 
+## Resource estimates and Auto M reuse
+
+Click **Estimate RAM and disk** before merging, or append `--estimate` to a merge command with `--out` or `--grid`. This checks output paths and available space including all headers, without writing models or validating weight values. Use `--preflight` separately to check NaN/Inf. Older safetensors versions without get_dtype may need tensor access to identify dtypes.
+
+The RAM figure approximates working tensors from the largest output tensor and mode-specific buffer counts. Mapped files, Python, the OS cache and library workspaces, especially SVD, can raise total usage. Grid variants are processed sequentially per tensor.
+
+In Gradio change the target percentage and click **Calculate M** again. The session keeps the last block measurements without weights. Changing file paths, sizes, modification times, mode, seed or rank cap triggers fresh analysis. Start a new session if replacing files while preserving all these attributes.
+
 ## Preflight and M grids
 
 Enter comma-separated values such as `0.2,0.5,0.8` in the Merge tab. **Check without saving** checks output names, combined space per volume, key and shape compatibility, finite matched inputs and finite outputs after casting. The log shows the largest relative block deltas and counts block tensors where the dot product of A−C and B−C is negative. This statistic does not predict image quality. Missing or incompatible tensors keep A's weights.

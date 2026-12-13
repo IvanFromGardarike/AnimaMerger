@@ -17,7 +17,7 @@ for _k in ("NO_PROXY", "no_proxy"):
 
 import gradio as gr
 
-from amutil import t, LANG, discover, guess_base, file_kind, check_outputs
+from amutil import scale_auto_m, t, LANG, discover, guess_base, file_kind, check_outputs
 
 VERSION = "1.1"
 # Newer Gradio takes css/theme in launch() and warns when they are passed to Blocks(); older ones only accept Blocks().
@@ -325,7 +325,7 @@ def analysis_signature(a, b, c, target):
     return [float(target)] + [[str(p), os.stat(p).st_size, os.stat(p).st_mtime_ns] for p in (a, b, c)]
 
 
-def preview_m(a, b, c, target, mode='add', seed=0, rank=64):
+def preview_m(a, b, c, target, mode='add', seed=0, rank=64, previous=None):
     need((a, "A"), (b, "B"), (c, "C"))
     signature = analysis_signature(a, b, c, target) + [mode, int(seed or 0), int(rank)]
     job = ["merge", "--a", a, "--b", b, "--c", c, "--recommend", str(target),
@@ -339,7 +339,12 @@ def preview_m(a, b, c, target, mode='add', seed=0, rank=64):
                     result.update(json.loads(line[7:]))
                     result["signature"] = signature
 
-    for output, progress, _ in run_jobs([job], collect):
+    if previous and previous.get("measurements") and previous["signature"][1:] == signature[1:]:
+        result = {**previous, **scale_auto_m(previous["measurements"], float(target)), "signature": signature}
+        updates = [(t("Использован предыдущий анализ блоков.", "Reused previous block analysis."), "", None)]
+    else:
+        updates = run_jobs([job], collect)
+    for output, progress, _ in updates:
         clean = "\n".join(line for line in output.splitlines() if not line.startswith("@@AUTO "))
         if not result:
             yield None, "", [], clean, progress
@@ -361,7 +366,7 @@ def apply_recommendation(result, a, b, c, target, per_block, mode="add", seed=0,
 
 
 def do_merge(a, b, c, ms, m_adaln, m_nonblock, block_m, name, dtype, dry, out_pat, adaln_pat, deep,
-             mode, density, seed, svd_rank=64, preflight=False):
+             mode, density, seed, svd_rank=64, preflight=False, estimate=False):
     need((a, "A"), (b, "B"), (c, "C"))
     mode = (mode or "add").split()[0]
     values = parse_ms(ms)
@@ -369,7 +374,9 @@ def do_merge(a, b, c, ms, m_adaln, m_nonblock, block_m, name, dtype, dry, out_pa
             "--mode", mode, "--density", str(density), "--seed", str(int(seed or 0))]
     if mode == "svd_delta":
         args += ["--svd-rank", str(int(svd_rank))]
-    if preflight:
+    if estimate:
+        args.append("--estimate")
+    elif preflight:
         args.append("--preflight")
     elif dry:
         args.append("--dry-run")
@@ -383,12 +390,16 @@ def do_merge(a, b, c, ms, m_adaln, m_nonblock, block_m, name, dtype, dry, out_pa
     if deep and deep.strip():
         args += ["--deep", " ".join(deep.split())]
     for m in values:
-        path = out_path(f"{base}{suffix}_M{fmt_m(m)}", "") if preflight or not dry else "-"
+        path = out_path(f"{base}{suffix}_M{fmt_m(m)}", "") if estimate or preflight or not dry else "-"
         if len(values) > 1:
             args += ["--grid", str(m), path]
-        elif preflight or not dry:
+        elif estimate or preflight or not dry:
             args += ["--out", path]
     yield from plain([args + dtype_args(dtype) + expert_args(out_pat, adaln_pat)])
+
+
+def estimate_merge(*inputs):
+    yield from do_merge(*inputs, estimate=True)
 
 
 def preflight_merge(*inputs):
@@ -1137,6 +1148,7 @@ def build():
                                         placeholder="0, L16-L27:mlp.layer1 mlp.layer2:{M}, adapter:*:0", info=DEEP_INFO)
                 with gr.Row():
                     m_dry = gr.Checkbox(label=t("Пробный прогон (не сохранять)", "Dry run (don't save)"))
+                    m_estimate = gr.Button(t("Оценить RAM и диск", "Estimate RAM and disk"))
                     m_check = gr.Button(t("Проверить без записи", "Check without saving"))
                     m_go = gr.Button(t("▶ Смержить", "▶ Merge"), variant="primary")
 
@@ -1545,12 +1557,13 @@ def build():
                         [parent_state, parent_summary, parent_table, parent_pick, log, prog])
         parent_apply.click(apply_parent, [parent_state, parent_pick, *parent_inputs], mC)
         auto_inputs = [mA, mB, mC, auto_target, m_mode, m_seed, m_rank]
-        auto_go.click(preview_m, auto_inputs, [auto_state, auto_summary, auto_table, log, prog])
+        auto_go.click(preview_m, [*auto_inputs, auto_state], [auto_state, auto_summary, auto_table, log, prog])
         auto_apply.click(apply_recommendation, [auto_state, *auto_inputs[:4], auto_blocks, m_mode, m_seed, m_rank, m_dens],
                          [m_ms, m_blk, m_mode, m_adaln, m_nonb, m_deep, m_dens, m_rank])
         merge_inputs = [mA, mB, mC, m_ms, m_adaln, m_nonb, m_blk, m_name, m_dtype, m_dry,
                         e_out, e_adaln, m_deep, m_mode, m_dens, m_seed, m_rank]
         m_go.click(do_merge, merge_inputs, LP)
+        m_estimate.click(estimate_merge, merge_inputs, LP)
         m_check.click(preflight_merge, merge_inputs, LP)
         b_add.click(add_lora_row, [b_rows, b_pick, b_str], b_rows)
         bal_inputs = [bM, b_rows, b_deep, b_cap, b_mins, b_source, bal_target, bal_priority]
