@@ -1169,6 +1169,12 @@ def main():
         if not 0 < args.recommend <= 100 or args.out:
             ap.error("--recommend requires 0 < PERCENT <= 100 and no --out")
         args.dry_run = True
+    if getattr(args, "balance", None) is not None:
+        if not 0 < args.balance <= 100 or args.out:
+            ap.error("--balance requires 0 < PERCENT <= 100 and no --out")
+        args.dry_run = True
+    elif getattr(args, "priorities", ""):
+        ap.error("--priorities requires --balance")
     if args.cmd in ("merge", "cross", "bake", "extract", "lora-merge") and not args.dry_run and not args.out and not grid:
         ap.error(t("укажи --out (или --dry-run)", "give --out (or --dry-run)"))
     if not 0 < getattr(args, "density", 1) <= 1:
