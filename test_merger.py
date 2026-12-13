@@ -290,6 +290,102 @@ class MergerTests(unittest.TestCase):
         self.assertIn("L01:*:{M}", jobs[0])
         self.assertIn("--preflight", checks[0])
 
+    def balance_files(self):
+        model = self.root / "base.safetensors"
+        save_file({f"blocks.{i}.q.weight": torch.eye(2) for i in range(2)}, str(model))
+        paths = []
+        for i, (block, delta) in enumerate([(0, torch.eye(2)), (0, torch.eye(2)),
+                                            (1, torch.eye(2)), (0, torch.eye(2).flip(0))]):
+            path = self.root / f"adapter{i}.safetensors"
+            save_file({f"blocks.{block}.q.diff": delta.contiguous()}, str(path))
+            paths.append(str(path))
+        return str(model), paths
+
+    def balance_result(self, model, rows, *extra):
+        args = ["bake", "--model", model, "--source-blocks", "40", "--balance", "10"]
+        for path, strength in rows:
+            args.extend(["--lora", f"{path}:{strength}"])
+        with patch.object(lt, "log") as messages:
+            self.cli([*args, *extra])
+        import json
+        return json.loads(messages.call_args.args[0].removeprefix("@@BALANCE "))
+
+    def test_signed_conflicts(self):
+        model, paths = self.balance_files()
+        result = self.balance_result(model, zip(paths, [1, -1, 0.3, 0.4]))
+        pairs = {(a, b): (shared, opposed, cosine, key)
+                 for a, b, shared, opposed, cosine, key in result["pairs"]}
+        self.assertEqual(pairs[1, 2], (1, 1, -1, "blocks.0.q.weight"))
+        self.assertEqual(pairs[1, 3], (0, 0, None, ""))
+        self.assertEqual(pairs[1, 4], (1, 0, 0, ""))
+        self.assertLess(result["strengths"][1], 0)
+        self.assertLessEqual(result["after_pct"], 10.00001)
+
+    def test_aligned_limit_and_bake(self):
+        model, paths = self.balance_files()
+        result = self.balance_result(model, zip(paths, [1, 1]), "--priorities", "3,1")
+        self.assertEqual(result["pairs"][0][4], 1)
+        self.assertAlmostEqual(result["strengths"][0] / result["strengths"][1], 3)
+        self.assertAlmostEqual(result["after_pct"], 10)
+        args = ["bake", "--model", model, "--source-blocks", "40", "--out", str(self.out)]
+        for path, value in zip(paths, result["strengths"]):
+            args.extend(["--lora", f"{path}:{value}"])
+        self.cli(args)
+        actual = load_file(str(self.out))["blocks.0.q.weight"]
+        torch.testing.assert_close(actual, torch.eye(2) * 1.1)
+
+    def test_cap_disabled_and_deep(self):
+        model, paths = self.balance_files()
+        result = self.balance_result(model, zip(paths, [0.02, 0, 0.9]), "--deep", "L01:*:0", "--cap", "0.01")
+        self.assertEqual(result["strengths"], [0.02, 0, 0.9])
+        self.assertEqual(result["clipped_after"], 1)
+        self.assertAlmostEqual(result["after_pct"], 1)
+        self.assertEqual(result["rows"][2][2], 0)
+
+    def test_balance_mapped_bias_and_clipping(self):
+        base, adapter = self.root / "base.safetensors", self.root / "adapter.safetensors"
+        weights = {f"blocks.{i}.q.weight": torch.eye(2) for i in range(40)}
+        weights.update({f"blocks.{i}.q.bias": torch.ones(2) for i in range(40)})
+        save_file(weights, str(base))
+        save_file({"blocks.1.q.diff": torch.eye(2), "blocks.1.q.diff_b": torch.ones(2)}, str(adapter))
+        result = self.balance_result(str(base), [(str(adapter), 1.)], "--source-blocks", "28",
+                                     "--deep", "L01:*:0", "--m-inserted", "0.5")
+        self.assertEqual(result["rows"][0][2], 2)
+        self.assertAlmostEqual(result["before_pct"], 50., places=4)
+        self.assertAlmostEqual(result["strengths"][0], 0.2, places=5)
+
+    def test_dora_balance_uses_base(self):
+        model, paths = self.balance_files()
+        save_file({"blocks.0.q.lora_up.weight": torch.zeros(2, 1),
+                   "blocks.0.q.lora_down.weight": torch.ones(1, 2),
+                   "blocks.0.q.dora_scale": torch.full((1, 2), 2.)}, paths[0])
+        result = self.balance_result(model, [(paths[0], 1)])
+        self.assertAlmostEqual(result["before_pct"], 100, places=3)
+        self.assertAlmostEqual(result["strengths"][0], 0.1, places=5)
+
+    def test_balance_validation(self):
+        model, paths = self.balance_files()
+        for bad in ["1", "1,0", "nan,1", "x,1"]:
+            with self.assertRaises(SystemExit):
+                self.balance_result(model, zip(paths, [1, 1]), "--priorities", bad)
+        with self.assertRaises(SystemExit):
+            self.balance_result(model, [(paths[0], 0)])
+        self.assertFalse(self.out.exists())
+
+    def test_balance_preview_and_stale_settings(self):
+        model, paths = self.balance_files()
+        rows = [[paths[0], 1.], [paths[1], 1.]]
+        inputs = [model, rows, "", 0, 0, "40", 10, ""]
+        old_files = set(self.root.iterdir())
+        state, _, _, pairs, _, _ = list(app.preview_balance(*inputs))[-1]
+        self.assertEqual(set(self.root.iterdir()), old_files)
+        self.assertEqual(pairs[0][4], "1.0")
+        applied = app.apply_balance(state, *inputs)
+        self.assertAlmostEqual(applied[0][1], 0.05)
+        rows[0][1] = -1
+        with self.assertRaises(ValueError):
+            app.apply_balance(state, *inputs)
+
     def test_grid(self):
         with patch.object(app, "plain", side_effect=lambda jobs: jobs):
             jobs = list(app.do_bake("base", [["style", 1]], "", 0, 0, "x"*180, None, False, "0.5,1"))
