@@ -73,6 +73,18 @@ python anima_merger.py genome --models models_folder --base anima_base.safetenso
 
 Set `ANIMA_LANG=en` or `ru` for the language of the CLI messages, `ANIMA_MERGER_PORT` to change the UI port.
 
+## Preflight and M grids
+
+Enter comma-separated values such as `0.2,0.5,0.8` in the Merge tab. **Check without saving** checks output names, combined space per volume, key and shape compatibility, finite matched inputs and finite outputs after casting. The log shows the largest relative block deltas and counts block tensors where the dot product of A−C and B−C is negative. This statistic does not predict image quality. Missing or incompatible tensors keep A's weights.
+
+Preflight runs the calculations without writing model files. It is an optional separate pass. Merge reads the inputs and computes B−C once across the grid. Each result gets independent `{M}` substitutions and a separate seeded DARE generator. Allow disk space for all temporary files. Results are published individually after the full grid finishes computing.
+
+```bash
+python anima_merger.py merge --a A.safetensors --b B.safetensors --c C.safetensors --grid 0.2 low.safetensors --grid 0.8 high.safetensors --preflight
+```
+
+Remove `--preflight` to write the files. For a single result use `--m 0.5 --out result.safetensors` instead of `--grid`. Single-pass grids are available for `merge`.
+
 ## Auto M and adaptive rank
 
 Choose A, B and C, expand **Auto M**, set a target (try 1%) and click **Calculate M**. Preview writes no model. Inspect the skipped keys and table. Uncheck Per block to use a single M. Apply to Add clears deep and the adaLN override, sets non-block M to zero and fills the multipliers. Start the merge separately.
