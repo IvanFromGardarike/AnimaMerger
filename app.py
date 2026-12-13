@@ -7,6 +7,8 @@ import re
 import subprocess
 import sys
 import threading
+import time
+from task_queue import TaskQueue
 from pathlib import Path
 
 os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
@@ -68,8 +70,8 @@ def save_settings(models_dir, lora_dir, out_dir):
     write_settings()
 
 
-_current = {"proc": None, "stop": False}
-_lock = threading.Lock()
+_queue = None
+_queue_lock = threading.Lock()
 
 
 # ------------------------------------------------------------- utilities ----
@@ -183,25 +185,49 @@ def prog_html(frac=None, label="", state="run"):
             f'<div style="width:{pct:.1f}%;height:100%;background:{col};transition:width .3s"></div></div>')
 
 
+def scheduler():
+    global _queue
+    with _queue_lock:
+        if _queue is None:
+            _queue = TaskQueue(ROOT / "task_queue.json", execute_ticket)
+        return _queue
+
+
+def check_plan(jobs):
+    paths = [job[i + (2 if flag == "--grid" else 1)] for job in jobs
+             for i, flag in enumerate(job) if flag in ("--out", "--save-map", "--grid")
+             and i + (2 if flag == "--grid" else 1) < len(job)]
+    check_outputs([p for p in paths if p != "-"])
+
+
 def run_jobs(jobs, after=None):
-    """jobs: list of argument lists. Yields (log, progress_html, report_path)."""
-    if not _lock.acquire(blocking=False):
-        yield t("Уже идёт другая операция.", "Another operation is running."), "", None
-        return
     try:
-        _current["stop"] = False
-        paths = [job[i + 1] for job in jobs for i, flag in enumerate(job)
-                 if flag in ("--out", "--save-map") and i + 1 < len(job)]
+        check_plan(jobs)
+    except FileExistsError as exc:
+        raise gr.Error(str(exc)) from exc
+    queue = scheduler()
+    ticket = queue.submit(jobs, after)
+    for state, latest in queue.follow(ticket):
+        if state == "cancelled":
+            yield (latest[0] if latest else "") + "\n" + t("Отменено", "Cancelled"), "", None
+        elif latest is None:
+            yield f"#{ticket.record['id']} · {state}", "", None
+        else:
+            yield latest
+
+
+def execute_ticket(ticket, publish):
+    jobs = ticket.record["jobs"]
+    check_plan(jobs)
+    stream = _run_jobs(jobs, ticket.after, ticket)
+    while True:
         try:
-            check_outputs(paths)
-        except FileExistsError as exc:
-            raise gr.Error(str(exc)) from exc
-        yield from _run_jobs(jobs, after)
-    finally:
-        _lock.release()
+            publish(next(stream))
+        except StopIteration as end:
+            return end.value
 
 
-def _run_jobs(jobs, after):
+def _run_jobs(jobs, after, ticket):
     log = []
     ok = True
     report = None
@@ -210,21 +236,21 @@ def _run_jobs(jobs, after):
                ANIMA_LANG=SET.get("lang", "en"))
     try:
         for n, args in enumerate(jobs, 1):
-            if _current["stop"]:
+            if ticket.stop:
                 ok = False
                 break
             cmd = [sys.executable, "-u", str(SCRIPT), *args]
             head = f"=== [{n}/{len(jobs)}] " if len(jobs) > 1 else "=== "
             log.append(head + " ".join(f'"{c}"' if " " in c else c for c in cmd[2:]))
             yield "\n".join(log), pg, report
-            if _current["stop"]:
+            if ticket.stop:
                 ok = False
                 break
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     cwd=str(ROOT), env=env, text=True, encoding="utf-8",
                                     errors="replace", bufsize=1)
-            _current["proc"] = proc
-            if _current["stop"]:
+            ticket.proc = proc
+            if ticket.stop:
                 proc.kill()
             step_label = f"[{n}/{len(jobs)}] " if len(jobs) > 1 else ""
             for line in proc.stdout:
@@ -244,8 +270,8 @@ def _run_jobs(jobs, after):
                 yield "\n".join(log), pg, report
             proc.wait()
             proc.stdout.close()
-            _current["proc"] = None
-            if _current["stop"]:
+            ticket.proc = None
+            if ticket.stop:
                 log.append("\n■ " + t("Остановлено пользователем.", "Stopped by the user."))
                 pg = prog_html(0, t("Остановлено", "Stopped"), "err")
                 ok = False
@@ -262,14 +288,15 @@ def _run_jobs(jobs, after):
         if after:
             after(ok, log)
             yield "\n".join(log), pg, report
+        return ok
     finally:
-        p = _current["proc"]
+        p = ticket.proc
         if p is not None and p.poll() is None:
             p.kill()
             p.wait()
         if p is not None and p.stdout is not None:
             p.stdout.close()
-        _current["proc"] = None
+        ticket.proc = None
 
 
 def report_view(path):
@@ -296,11 +323,30 @@ def with_report(jobs):
 
 
 def stop():
-    _current["stop"] = True
-    p = _current["proc"]
-    if p is not None and p.poll() is None:
-        p.kill()
+    queue = scheduler()
+    with queue.cv:
+        if queue.active:
+            queue.change(queue.active.record["id"], "cancel")
     return gr.update()
+
+
+def queue_rows():
+    rows = []
+    for r in scheduler().snapshot():
+        jobs = r["jobs"]
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r.get("finished", r["created"])))
+        rows.append([r["id"], r["state"], r["priority"], stamp,
+                     " + ".join(job[0] for job in jobs), " ".join(jobs[0][1:])[:350],
+                     r.get("error") or r.get("report", "")])
+    return rows
+
+
+def queue_change(key, action):
+    try:
+        scheduler().change(int(key), action)
+    except (TypeError, ValueError) as exc:
+        raise gr.Error(str(exc)) from exc
+    return queue_rows()
 
 
 def preset_args(preset, inserted, what="spec"):
@@ -1511,6 +1557,25 @@ def build():
                 i_go = gr.Button(t("▶ Показать структуру", "▶ Show structure"))
 
             # ---------------- expert
+            with gr.Tab(t("Очередь и история", "Queue and history")):
+                gr.Markdown(t("Один исполнитель. При равном приоритете первым идёт более раннее задание. "
+                              "После перезапуска возобновляй held вручную. Прерванные задания не повторяются.",
+                              "One worker, FIFO within each priority. Resume held jobs manually after restart. "
+                              "Interrupted jobs are never retried automatically."))
+                q_table = gr.Dataframe(headers=["ID", t("Статус", "State"), t("Приоритет", "Priority"),
+                                                t("Время", "Time"), t("Операции", "Commands"), t("Параметры", "Arguments"),
+                                                t("Отчёт / ошибка", "Report / error")],
+                                       interactive=False)
+                with gr.Row():
+                    q_id = gr.Number(label="ID", precision=0, minimum=1)
+                    q_action = gr.Dropdown([(t("Высокий", "High"), "high"), (t("Обычный", "Normal"), "normal"),
+                                            (t("Низкий", "Low"), "low"), (t("Возобновить", "Resume"), "resume"),
+                                            (t("Отменить", "Cancel"), "cancel")], value="high", label=t("Действие", "Action"))
+                    q_apply = gr.Button(t("Применить", "Apply"))
+                    q_refresh = gr.Button(t("Обновить", "Refresh"))
+                q_refresh.click(queue_rows, None, q_table, queue=False)
+                q_apply.click(queue_change, [q_id, q_action], q_table, queue=False)
+                gr.Timer(3).tick(queue_rows, None, q_table, queue=False)
             with gr.Tab(t("Эксперт", "Expert")):
                 e_sample = gr.Number(label=t("auto-карта: элементов тензора для оценки схожести",
                                              "auto map: tensor elements to sample"), value=1_000_000, precision=0)
@@ -1562,20 +1627,20 @@ def build():
                          [m_ms, m_blk, m_mode, m_adaln, m_nonb, m_deep, m_dens, m_rank])
         merge_inputs = [mA, mB, mC, m_ms, m_adaln, m_nonb, m_blk, m_name, m_dtype, m_dry,
                         e_out, e_adaln, m_deep, m_mode, m_dens, m_seed, m_rank]
-        m_go.click(do_merge, merge_inputs, LP)
+        m_go.click(do_merge, merge_inputs, LP, trigger_mode="multiple", concurrency_limit=None)
         m_estimate.click(estimate_merge, merge_inputs, LP)
         m_check.click(preflight_merge, merge_inputs, LP)
         b_add.click(add_lora_row, [b_rows, b_pick, b_str], b_rows)
         bal_inputs = [bM, b_rows, b_deep, b_cap, b_mins, b_source, bal_target, bal_priority]
         bal_go.click(preview_balance, bal_inputs, [bal_state, bal_summary, bal_rows, bal_pairs, log, prog])
         bal_apply.click(apply_balance, [bal_state, *bal_inputs], b_rows)
-        b_go.click(do_bake, [bM, b_rows, b_deep, b_cap, b_mins, b_name, b_dtype, b_dry, b_grid, b_source], LP)
-        x_go.click(do_extract, [xT, xB, x_rank, x_ra, x_deep, x_nonb, x_clamp, x_dev, x_name, x_dtype, x_dry, x_energy], LP
+        b_go.click(do_bake, [bM, b_rows, b_deep, b_cap, b_mins, b_name, b_dtype, b_dry, b_grid, b_source], LP, trigger_mode="multiple", concurrency_limit=None)
+        x_go.click(do_extract, [xT, xB, x_rank, x_ra, x_deep, x_nonb, x_clamp, x_dev, x_name, x_dtype, x_dry, x_energy], LP, trigger_mode="multiple", concurrency_limit=None
                    ).then(lambda d: gr.update(choices=scan_files(d)), lora_dir, b_pick)
         j_add.click(add_lora_row, [j_rows, j_pick, j_str], j_rows)
-        j_go.click(do_lora_merge, [j_rows, j_deep, j_mode, j_rank, j_dev, j_name, j_dtype, j_dry, j_source], LP
+        j_go.click(do_lora_merge, [j_rows, j_deep, j_mode, j_rank, j_dev, j_name, j_dtype, j_dry, j_source], LP, trigger_mode="multiple", concurrency_limit=None
                    ).then(lambda d: gr.update(choices=scan_files(d)), lora_dir, b_pick)
-        v_go.click(do_convert, [v_files, v_folder, v_to, v_mins, v_out, v_source], LP
+        v_go.click(do_convert, [v_files, v_folder, v_to, v_mins, v_out, v_source], LP, trigger_mode="multiple", concurrency_limit=None
                    ).then(lambda d: gr.update(choices=scan_files(d)), lora_dir, b_pick)
         models_dir.change(lambda d: d, models_dir, a_pdir)
         a_pbuild.click(do_profiles_build, [a_pdir, a_preb], LP).then(profiles_summary, None, a_pinfo)
@@ -1588,14 +1653,14 @@ def build():
         r_go.click(do_meta, [rM, r_sha], LR)
         l_go.click(do_lora_info, [lF, lD, lS, lM, a_dev], LR)
         r_check.click(check_recipe, r_text, log)
-        r_run.click(do_recipe, [r_text, r_clean], LP)
+        r_run.click(do_recipe, [r_text, r_clean], LP, trigger_mode="multiple", concurrency_limit=None)
         c_go.click(do_cross, [cT, cF, cFB, c_src, c_ref, c_ins, c_preset, c_copy, c_map, c_save_map,
                               c_mins, c_isrc, c_fold, c_ms, c_adaln, c_nonb, c_blk, c_name, c_dtype,
-                              c_dry, e_sample, e_out, e_adaln, c_deep], LP
+                              c_dry, e_sample, e_out, e_adaln, c_deep], LP, trigger_mode="multiple", concurrency_limit=None
                    ).then(lambda: gr.update(choices=scan_maps()), None, c_map)
-        p_mgo.click(do_map, [pS, pL, p_src, p_ins, p_preset, p_keep, p_name, e_sample, e_out, e_adaln], LP
+        p_mgo.click(do_map, [pS, pL, p_src, p_ins, p_preset, p_keep, p_name, e_sample, e_out, e_adaln], LP, trigger_mode="multiple", concurrency_limit=None
                     ).then(lambda: gr.update(choices=scan_maps()), None, c_map)
-        i_go.click(do_info, [iM, e_out, e_adaln], LP)
+        i_go.click(do_info, [iM, e_out, e_adaln], LP, trigger_mode="multiple", concurrency_limit=None)
         stop_btn.click(stop, None, None, queue=False)
     return ui
 
