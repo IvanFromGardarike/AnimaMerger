@@ -101,6 +101,18 @@ The command emits JSON prefixed with `@@PARENT`. Add `--exact` for full comparis
 python anima_merger.py parent --target B.safetensors --cands models --suggest
 ```
 
+## TIES, DARE-TIES and SVD Delta
+
+For `ties` and `dare_ties`, choose A and B sharing a base C. TIES retains the largest absolute entries of each task vector A−C and B−C according to `--density`. DARE-TIES independently drops entries at random and divides survivors by density. Low densities can amplify individual changes substantially.
+
+The sum elects the sign. Only entries matching it are averaged, with zero for ties. M=1 yields C plus this consensus, M=0 keeps A. Intermediate values interpolate linearly. Try M=0.25, 0.5 and 1. Auto M measures raw B−C and is uncalibrated for these modes.
+
+In `svd_delta`, A receives M times a low-rank approximation of B−C capped at `--svd-rank` (default 64). Large matrices use seeded randomized SVD. All grid outputs share one decomposition per matrix. Output size stays comparable at the same dtype. All three modes use plain A + M × (B−C) for scalars and vectors.
+
+```bash
+python anima_merger.py merge --a A.safetensors --b B.safetensors --c C.safetensors --mode ties --density 0.2 --m 0.5 --out ties.safetensors
+```
+
 ## Preflight and M grids
 
 Enter comma-separated values such as `0.2,0.5,0.8` in the Merge tab. **Check without saving** checks output names, combined space per volume, key and shape compatibility, finite matched inputs and finite outputs after casting. The log shows the largest relative block deltas and counts block tensors where the dot product of A−C and B−C is negative. This statistic does not predict image quality. Missing or incompatible tensors keep A's weights.
