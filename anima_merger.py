@@ -21,7 +21,7 @@ from pathlib import Path
 import math
 import tempfile
 import shutil
-from amutil import check_outputs
+from amutil import check_outputs, scale_auto_m
 import json
 import os
 import re
@@ -449,7 +449,7 @@ def apply_mode(a, d, m, mode, density=0.2, gen=None, c=None, proj=1.0, svd_rank=
     if mode in CONSENSUS:
         return torch.lerp(a, c + consensus_delta(a - c, d, mode, density, gen), m)
     if mode == "add" or d.numel() < 2:
-        return a + m * d
+        return (m * d).add_(a)
     if mode == "topk":
         # Only the strongest changes: the `density` share of elements with the largest |d|.
         k = max(1, int(d.numel() * density))
@@ -496,10 +496,36 @@ def apply_mode(a, d, m, mode, density=0.2, gen=None, c=None, proj=1.0, svd_rank=
 
 # ------------------------------------------------------------------ merge --
 
+def header_dtype(model, key):
+    view = model.f.get_slice(key)
+    if not hasattr(view, "get_dtype"):
+        return model.get(key).dtype
+    code = view.get_dtype()
+    for name, tag in _ST_DTYPE.items():
+        if tag == code:
+            return getattr(torch, name)
+    raise ValueError(f"{key}: unsupported dtype {code}")
+
+
+def resource_estimate(specs, mode, variants):
+    """Rough tensor workspace only, excluding mapped input pages and backend workspaces."""
+    largest = max((v.numel() for v in specs.values()), default=0)
+    # FP32-equivalent buffers including intermediate masks and int64 indices.
+    buffers = {"add": 5, "svd_delta": 10, "ties": 14, "dare_ties": 12,
+               "topk": 10, "dare": 7, "normdir": 9}.get(mode, 8)
+    workspace = largest * 4 * buffers
+    payload = sum(v.numel() * v.element_size() for v in specs.values()) * variants
+    log(t(f"Оценка RAM для тензоров ~{workspace / 2**20:.1f} МиБ (без mmap и рабочих буферов библиотек). "
+          f"Данные {variants} файлов без заголовков: {payload:,} байт.",
+          f"Tensor RAM estimate ~{workspace / 2**20:.1f} MiB (excluding mmap and library workspaces). "
+          f"Payload of {variants} files without headers: {payload:,} bytes."))
+    return workspace, payload
+
+
 def output_specs(model, keys, dtype):
     """Shape and dtype only. No output weight storage is allocated."""
     return {key: torch.empty(model.shape(key), device="meta",
-                             dtype=DTYPES[dtype] if dtype else model.get(key).dtype)
+                             dtype=DTYPES[dtype] if dtype else header_dtype(model, key))
             for key in keys}
 
 
@@ -563,7 +589,6 @@ def recommend_merge(models, indexes, target_pct, mode="add", seed=0, rank_cap=64
         raise SystemExit(t("Auto M недоступен для нелинейного normdir.", "Auto M does not support nonlinear normdir."))
     settings = tune_parameters(models, indexes, mode, rank_cap, seed)
     gen = torch.Generator().manual_seed(seed)
-    from statistics import median
     a, b, c = models
     ia, ib, ic = indexes
     sums = defaultdict(lambda: [0., 0.])
@@ -597,17 +622,9 @@ def recommend_merge(models, indexes, target_pct, mode="add", seed=0, rank_cap=64
     ratios = {i: math.sqrt(d2 / a2) for i, (a2, d2) in sums.items() if a2 > 0 and d2 > 0}
     if not ratios:
         raise SystemExit(t("Нет ненулевых сопоставимых блоков.", "No matching nonzero blocks."))
-    target = target_pct / 100
-    m = min(1., target / median(ratios.values()))
-    rows = []
-    factors = []
-    for i in sorted(a.blocks):
-        ratio = ratios.get(i, 0.)
-        local = min(1., target / ratio) if ratio else 0.
-        factors.append(f"{i}:{local / m:.9g}")
-        rows.append([i, round(100 * ratio, 6), round(local, 8)])
-    return dict(mode=mode, seed=seed, **settings, m=m, block_m=",".join(factors), rows=rows, matched=matched,
-                missing=missing, mismatched=mismatched, target_pct=target_pct)
+    measurements = [[i, ratios.get(i, 0.)] for i in sorted(a.blocks)]
+    return dict(mode=mode, seed=seed, **settings, **scale_auto_m(measurements, target_pct),
+                measurements=measurements, matched=matched, missing=missing, mismatched=mismatched)
 
 
 def cmd_merge(args):
@@ -707,6 +724,9 @@ def cmd_merge(args):
                 relative[nk[1]][1] += float(delta.norm()) ** 2
                 counts["conflict"] += int(float(((af - cf) * delta).sum()) < 0)
                 counts["blocks"] += 1
+        del bf
+        if args.mode not in (*CONSENSUS, "ortho_delta"):
+            cf = None
         # Reuse the same random masks or decomposition across all grid entries.
         target = None
         if ta.dim() >= 2 and delta.numel():
@@ -714,17 +734,19 @@ def cmd_merge(args):
                 target = cf + consensus_delta(af - cf, delta, args.mode, args.density, shared_gen)
             elif args.mode == "svd_delta":
                 delta = svd_delta(delta, args.svd_rank, args.seed)
+        if target is not None:
+            del delta, cf
         for i, factor in enumerate(factors):
             if factor == 0:
                 # A zero local M must not shift later DARE masks relative to Auto M.
-                if args.mode == "dare" and ta.dim() >= 2 and delta.numel() >= 2:
+                if args.mode == "dare" and ta.dim() >= 2 and ta.numel() >= 2:
                     torch.rand(delta.shape, generator=generators[i])
                 yield cast(ta, ta, args.save_dtype)
                 continue
             if target is not None:
                 result = torch.lerp(af, target, factor)
             elif ta.dim() < 2 or args.mode == "svd_delta" or not delta.numel():
-                result = af + factor * delta
+                result = (factor * delta).add_(af)
             else:
                 result = apply_mode(af, delta, factor, args.mode, args.density, generators[i],
                                     c=cf, proj=args.proj)
@@ -733,6 +755,11 @@ def cmd_merge(args):
             del result
 
     specs = output_specs(A, by_key, args.save_dtype)
+    resource_estimate(specs, args.mode, len(paths))
+    if args.estimate:
+        check_capacity(paths, [sum(v.numel() * v.element_size() for v in specs.values())
+                               + len(tensor_header(specs, md)) for md in metadata])
+        return
     write_batch(specs, paths, metadata, produce, dry=args.dry_run or preflight, preflight=preflight)
     stats.report("B - C")
     for example in examples:
@@ -1225,6 +1252,7 @@ def main():
     p.set_defaults(m=None)
     p.add_argument("--grid", nargs=2, action="append", metavar=("M", "PATH"),
                    help=t("Повторяй для каждого варианта вместо --m и --out", "Repeat per variant instead of --m and --out"))
+    p.add_argument("--estimate", action="store_true", help="Estimate RAM and check disk space without merging")
     p.add_argument("--preflight", action="store_true",
                    help=t("Проверить мердж без записи", "Check the merge without writing files"))
     p.add_argument("--recommend", type=float, metavar="PERCENT",
@@ -1293,9 +1321,11 @@ def main():
             ap.error("--grid: NaN/Inf")
     if args.cmd == "merge" and args.m is None:
         args.m = 1.0
-    if getattr(args, "preflight", False):
+    if getattr(args, "estimate", False) and (args.preflight or args.dry_run):
+        ap.error("--estimate cannot be combined with --preflight or --dry-run")
+    if getattr(args, "preflight", False) or getattr(args, "estimate", False):
         if args.recommend is not None or not (args.out or grid):
-            ap.error("--preflight requires --out or --grid, without --recommend")
+            ap.error("--preflight/--estimate requires --out or --grid, without --recommend")
     if getattr(args, "recommend", None) is not None:
         if not 0 < args.recommend <= 100 or args.out:
             ap.error("--recommend requires 0 < PERCENT <= 100 and no --out")
