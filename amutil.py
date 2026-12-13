@@ -258,3 +258,14 @@ def safe_print_setup():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+
+
+def check_outputs(paths):
+    """Reject collisions before starting a batch, including existing results."""
+    seen = set()
+    for path in paths:
+        key = os.path.normcase(os.path.realpath(path))
+        if key in seen or os.path.lexists(path):
+            raise FileExistsError(t(f"Файл уже существует или имя повторяется: {path}. Выбери другое имя.",
+                                    f"Existing or duplicate output: {path}. Choose a different name."))
+        seen.add(key)
