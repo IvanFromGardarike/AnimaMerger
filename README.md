@@ -58,6 +58,22 @@ As in Forge Neo recipes: `0.5, L16-L27:mlp.layer1 mlp.layer2:0.2, L00-L27:adaln:
 - `adapter:*:0` / `adapter:self_attn:0.5` — rules for the LLM adapter (`llm_adapter`);
 - `^cross_attn` — match only from the start of the layer name. Plain `cross_attn` also matches `adaln_modulation_cross_attn`; the tool warns when a rule catches adaLN layers like that.
 
+## Python computation core
+
+Use `merge_core.py` with PyTorch and the adjacent `auto_math.py`. Create one engine per job. Supply matching CPU tensors of equal shape in stable order. Consume the full grid before advancing to the next tensor. Keep the grid width constant for DARE. Treat outputs as read-only because M=0 returns A itself.
+
+`merge_core.recommend_merge` accepts three sources with `get(key)`, `shape(key)` and a `blocks` attribute, three mappings from `("b", block_index, layer_name)` to keys, and a target percentage. Optional `on_step()` runs once per A key. The caller handles key matching, layer rules, file writes and reporting.
+
+```python
+import torch
+from merge_core import MergeEngine
+
+engine = MergeEngine("ties", density=0.25, seed=42)
+a, b, c = torch.ones(4, 4), torch.eye(4), torch.zeros(4, 4)
+for tensor in engine.merge(a, b, c, [0.25, 0.5, 1.0]):
+    print(tensor.norm().item())
+```
+
 ## Command line
 
 Every UI action is a command: `python anima_merger.py <command> --help`

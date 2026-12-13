@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+from auto_math import scale_auto_m
+
 ROOT = Path(__file__).resolve().parent
 SETTINGS_FILE = ROOT / "settings.json"
 
@@ -270,23 +272,6 @@ def check_outputs(paths):
                                     f"Existing or duplicate output: {path}. Choose a different name."))
         seen.add(key)
 
-
-def scale_auto_m(measurements, target_pct):
-    """Recalculate coefficients from full precision block measurements."""
-    from statistics import median
-    if not 0 < target_pct <= 100:
-        raise ValueError("0 < target_pct <= 100")
-    ratios = dict(measurements)
-    target = target_pct / 100
-    m = min(1., target / median(r for r in ratios.values() if r > 0))
-    rows = []
-    factors = []
-    for i in sorted(ratios):
-        ratio = ratios.get(i, 0.)
-        local = min(1., target / ratio) if ratio else 0.
-        factors.append(f"{i}:{local / m:.9g}")
-        rows.append([i, round(100 * ratio, 6), round(local, 8)])
-    return dict(m=m, block_m=",".join(factors), rows=rows, target_pct=target_pct)
 
 # Trainer's existing safetensors fields. Do not copy dataset paths or captions into lineage.
 TRAINER_FIELDS = (
