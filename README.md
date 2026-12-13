@@ -89,6 +89,18 @@ python anima_merger.py bake --model Base.safetensors --lora Character.safetensor
 
 The command prints suggestions and an `@@BALANCE` JSON line. Each entry in `pairs` contains two one-based adapter indices, shared tensor count, opposing count, cosine and strongest conflict key.
 
+## Finding a candidate C for B
+
+Select B and open the parent picker in Merge / rebase. Choose candidates or leave the list empty to search models recursively. Compare with B, review the ranking and apply your selection to C. Start the merge separately.
+
+Lower ‖B − C‖ / ‖B‖ means closer weights. Copies of B and incompatible models are excluded. Cached profiles give approximate distances by default. Use exact mode to compare all weights. Choose manually if only one candidate qualifies, the best distance exceeds 20%, or the runner-up is within 30% of the best distance. The closest match may be a later checkpoint.
+
+The command emits JSON prefixed with `@@PARENT`. Add `--exact` for full comparison. Do not combine `--suggest` with `--base`.
+
+```bash
+python anima_merger.py parent --target B.safetensors --cands models --suggest
+```
+
 ## Preflight and M grids
 
 Enter comma-separated values such as `0.2,0.5,0.8` in the Merge tab. **Check without saving** checks output names, combined space per volume, key and shape compatibility, finite matched inputs and finite outputs after casting. The log shows the largest relative block deltas and counts block tensors where the dot product of A−C and B−C is negative. This statistic does not predict image quality. Missing or incompatible tensors keep A's weights.
