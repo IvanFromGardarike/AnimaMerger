@@ -16,6 +16,9 @@ Commands:
 Usage: python anima_merger.py <command> --help
 """
 import argparse
+import math
+import tempfile
+from amutil import check_outputs
 import json
 import os
 import re
@@ -121,6 +124,8 @@ def parse_block_m(spec):
             continue
         rng, val = part.split(":")
         val = float(val)
+        if not math.isfinite(val):
+            raise ValueError("Non-finite block multiplier")
         if "-" in rng:
             a, b = rng.split("-")
             for i in range(int(a), int(b) + 1):
@@ -275,7 +280,8 @@ _ST_DTYPE = {
 
 def save_with_progress(tensors, out_path, metadata=None):
     """Write .safetensors one tensor at a time with progress (safetensors' save_file builds
-    the whole file in memory and stays silent). Writes <name>.part, renames at the end."""
+    the whole file in memory and stays silent). Publish only a complete, new file."""
+    check_outputs([out_path])
     names = list(tensors)
     header, off = {}, 0
     for n in names:
@@ -291,31 +297,42 @@ def save_with_progress(tensors, out_path, metadata=None):
     hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
     hb += b" " * (-len(hb) % 8)
     total = off
-    tmp = out_path + ".part"
+    folder = os.path.dirname(os.path.abspath(out_path))
     t0 = time.time()
     prog = Progress(max(1, total // (1 << 20)), t("Запись файла", "Writing file"))
     done_mb = 0
     done = 0
+    tmp = None
     try:
-        with open(tmp, "wb") as f:
+        with tempfile.NamedTemporaryFile(dir=folder, suffix=".part", delete=False) as f:
+            tmp = f.name
             f.write(len(hb).to_bytes(8, "little"))
             f.write(hb)
             for n in names:
                 tt = tensors[n].detach().contiguous().reshape(-1)
                 if tt.numel():
+                    if tt.is_floating_point():
+                        for chunk in tt.split(1 << 22):
+                            if not torch.isfinite(chunk.float() if tt.element_size() == 1 else chunk).all():
+                                raise ValueError(f"NaN/Inf: {n} ({tt.dtype})")
                     f.write(memoryview(tt.view(torch.uint8).numpy()))
                 done += tt.numel() * tt.element_size()
                 mb = done >> 20
                 if mb > done_mb:
                     prog.step(mb - done_mb)
                     done_mb = mb
-        os.replace(tmp, out_path)
-    except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
+        # Atomic publication without replacing a file created by another job.
+        if os.name == "nt":
+            os.rename(tmp, out_path)
+            tmp = None
+        else:
+            os.link(tmp, out_path)
+    finally:
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except FileNotFoundError:
+                pass
     prog.finish()
     el = max(time.time() - t0, 1e-6)
     log(t(f"  записано {total / 2**30:.2f} ГБ за {el:.0f} с ({total / 2**20 / el:.0f} МБ/с)",
@@ -352,8 +369,10 @@ def apply_mode(a, d, m, mode, density=0.2, gen=None, c=None, proj=1.0):
         if k >= d.numel():
             return a + m * d
         flat = d.abs().flatten()
-        thr = torch.kthvalue(flat, flat.numel() - k + 1).values
-        return a + m * d * (d.abs() >= thr)
+        indices = torch.topk(flat, k, sorted=False).indices
+        keep = torch.zeros_like(flat, dtype=torch.bool)
+        keep[indices] = True
+        return a + m * d * keep.reshape(d.shape)
     if mode == "dare":
         # Randomly keep a `density` share of the delta and rescale by 1/density.
         keep = torch.rand(d.shape, generator=gen) < density
@@ -654,7 +673,7 @@ def cmd_map(args):
         mp, s_out = make_map(a, b, args, args.source)
         print_map(mp, s_out)
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
+        with open(args.out, "x", encoding="utf-8") as fh:
             json.dump(mp, fh, ensure_ascii=False, indent=2)
         log(t("\nКарта сохранена: ", "\nMap saved: ") + args.out)
 
@@ -690,7 +709,7 @@ def load_or_make_map(args, ft_base, target):
         mp, s_out = make_map(small, large, args, args.map_source)
         print_map(mp, s_out)
         if args.save_map:
-            with open(args.save_map, "w", encoding="utf-8") as fh:
+            with open(args.save_map, "x", encoding="utf-8") as fh:
                 json.dump(mp, fh, ensure_ascii=False, indent=2)
             log(t("Карта сохранена: ", "Map saved: ") + args.save_map)
     if (mp["small_blocks"], mp["large_blocks"]) != (small_n, large_n):
@@ -977,6 +996,20 @@ def main():
     args = ap.parse_args()
     if args.cmd in ("merge", "cross", "bake", "extract", "lora-merge") and not args.dry_run and not args.out:
         ap.error(t("укажи --out (или --dry-run)", "give --out (or --dry-run)"))
+    if not 0 < getattr(args, "density", 1) <= 1:
+        ap.error("0 < density <= 1")
+    if any(isinstance(v, float) and not math.isfinite(v) for v in vars(args).values()):
+        ap.error("NaN/Inf")
+    if getattr(args, "cap", 0) < 0:
+        ap.error("cap >= 0")
+    if args.cmd in ("merge", "cross", "bake", "extract", "lora-merge", "map"):
+        outputs = [getattr(args, "save_map", None)]
+        if not getattr(args, "dry_run", False):
+            outputs.append(args.out)
+        try:
+            check_outputs(p for p in outputs if p)
+        except FileExistsError as exc:
+            ap.error(str(exc))
     with torch.no_grad():
         args.func(args)
 
