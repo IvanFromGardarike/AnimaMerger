@@ -17,7 +17,7 @@ for _k in ("NO_PROXY", "no_proxy"):
 
 import gradio as gr
 
-from amutil import t, LANG, discover, guess_base, file_kind
+from amutil import t, LANG, discover, guess_base, file_kind, check_outputs
 
 VERSION = "1.1"
 # Newer Gradio takes css/theme in launch() and warns when they are passed to Blocks(); older ones only accept Blocks().
@@ -113,7 +113,7 @@ def out_path(name, default, folder=None, ext=".safetensors"):
     if not name.lower().endswith(ext):
         name += ext
     p = Path(name)
-    return str(p if p.is_absolute() else (folder or out_dir()) / p)
+    return str((p if p.is_absolute() else (folder or out_dir()) / p).absolute())
 
 
 def parse_ms(text):
@@ -185,12 +185,23 @@ def prog_html(frac=None, label="", state="run"):
 
 def run_jobs(jobs, after=None):
     """jobs: list of argument lists. Yields (log, progress_html, report_path)."""
-    with _lock:
-        if _current["proc"] is not None:
-            yield t("Уже идёт другая операция. Дождись окончания или нажми «Стоп».",
-                    "Another operation is running. Wait for it or press Stop."), "", None
-            return
+    if not _lock.acquire(blocking=False):
+        yield t("Уже идёт другая операция.", "Another operation is running."), "", None
+        return
+    try:
         _current["stop"] = False
+        paths = [job[i + 1] for job in jobs for i, flag in enumerate(job)
+                 if flag in ("--out", "--save-map") and i + 1 < len(job)]
+        try:
+            check_outputs(paths)
+        except FileExistsError as exc:
+            raise gr.Error(str(exc)) from exc
+        yield from _run_jobs(jobs, after)
+    finally:
+        _lock.release()
+
+
+def _run_jobs(jobs, after):
     log = []
     ok = True
     report = None
@@ -206,10 +217,15 @@ def run_jobs(jobs, after=None):
             head = f"=== [{n}/{len(jobs)}] " if len(jobs) > 1 else "=== "
             log.append(head + " ".join(f'"{c}"' if " " in c else c for c in cmd[2:]))
             yield "\n".join(log), pg, report
+            if _current["stop"]:
+                ok = False
+                break
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     cwd=str(ROOT), env=env, text=True, encoding="utf-8",
                                     errors="replace", bufsize=1)
             _current["proc"] = proc
+            if _current["stop"]:
+                proc.kill()
             step_label = f"[{n}/{len(jobs)}] " if len(jobs) > 1 else ""
             for line in proc.stdout:
                 line = line.rstrip("\n")
@@ -249,6 +265,7 @@ def run_jobs(jobs, after=None):
         p = _current["proc"]
         if p is not None and p.poll() is None:
             p.kill()
+            p.wait()
         _current["proc"] = None
 
 
@@ -347,7 +364,13 @@ def do_cross(target, ft, ft_base, map_source, ref_base, inserted, preset, copy_f
     for k, m in enumerate(parse_ms(ms)):
         args = ["cross", *common, *mult_args(m, m_adaln, m_nonblock, block_m, deep)]
         if save_map and k == 0 and map_source != "file":
-            args += ["--save-map", out_path(f"map_{stem(ft_base)}_{stem(target)}", "", MAP_DIR, ".json")]
+            base_map = MAP_DIR / f"map_{stem(ft_base)}_{stem(target)}.json"
+            candidate = base_map
+            serial = 1
+            while candidate.exists():
+                serial += 1
+                candidate = base_map.with_name(f"{base_map.stem}_{serial}.json")
+            args += ["--save-map", str(candidate)]
         if dry:
             args.append("--dry-run")
         else:
@@ -389,7 +412,7 @@ def add_lora_row(rows, lora, strength):
     return data or [["", 1.0]]
 
 
-def do_bake(model, rows, deep, cap, m_ins, name, dtype, dry, grid):
+def do_bake(model, rows, deep, cap, m_ins, name, dtype, dry, grid, source="auto"):
     need((model, t("модель", "model")))
     specs = lora_specs(rows)
     if not specs:
@@ -399,6 +422,7 @@ def do_bake(model, rows, deep, cap, m_ins, name, dtype, dry, grid):
     for g in mults:
         sp = specs if g is None else [f"{s.rsplit(':', 1)[0]}:{float(s.rsplit(':', 1)[1]) * g:g}" for s in specs]
         args = ["bake", "--model", model]
+        args += ["--source-blocks", source]
         for s in sp:
             args += ["--lora", s]
         if deep and deep.strip():
@@ -412,9 +436,8 @@ def do_bake(model, rows, deep, cap, m_ins, name, dtype, dry, grid):
         else:
             base = strip_ext((name or "").strip() or
                              f"{stem(model)}+{'+'.join(stem(s.rsplit(':', 1)[0]) for s in specs)}")
-            if g is not None:
-                base += f"_x{fmt_m(g)}"
-            args += ["--out", out_path(base[:180], "")]
+            suffix = f"_x{fmt_m(g)}" if g is not None else ""
+            args += ["--out", out_path(base[:180 - len(suffix)] + suffix, "")]
         jobs.append(args + dtype_args(dtype))
     yield from plain(jobs)
 
@@ -442,11 +465,12 @@ def do_extract(tuned, base, rank, rank_adaln, deep, nonblock, clamp, device, nam
     yield from plain([args])
 
 
-def do_lora_merge(rows, deep, mode, rank, device, name, dtype, dry):
+def do_lora_merge(rows, deep, mode, rank, device, name, dtype, dry, source="auto"):
     specs = lora_specs(rows)
     if len(specs) < 2:
         raise gr.Error(t("Добавь хотя бы две LoRA.", "Add at least two LoRAs."))
     args = ["lora-merge"]
+    args += ["--source-blocks", source]
     for s in specs:
         args += ["--lora", s]
     args += ["--mode", mode, "--rank", str(int(rank)), "--device", device, "--save-dtype", dtype]
@@ -463,13 +487,14 @@ def do_lora_merge(rows, deep, mode, rank, device, name, dtype, dry):
     yield from plain([args])
 
 
-def do_convert(files, folder, to, m_ins, out_folder):
+def do_convert(files, folder, to, m_ins, out_folder, source="auto"):
     items = list(files or [])
     if folder and folder.strip():
         items.append(folder.strip().strip('"'))
     if not items:
         raise gr.Error(t("Выбери LoRA или укажи папку.", "Pick LoRA files or a folder."))
     args = ["lora-convert", "--lora", *items, "--to", to, "--m-inserted", str(m_ins)]
+    args += ["--source-blocks", source]
     if out_folder and out_folder.strip():
         args += ["--out-dir", out_folder.strip().strip('"')]
     yield from plain([args])
@@ -657,13 +682,15 @@ def parse_recipe(text, used=None):
             raise gr.Error(t(f"Строка {ln}: нужно «Имя = команда ключ=значение ...»",
                              f"Line {ln}: expected 'Name = command key=value ...'"))
         name, cmd, rest = m.group(1), m.group(2), m.group(3)
+        if name in outputs:
+            raise gr.Error(t(f"Строка {ln}: повтор имени {name}", f"Line {ln}: duplicate step {name}"))
         args = [cmd]
         has_preset = False
         for tm in TOKEN_RE.finditer(rest):
             key, val = tm.group(1).lower(), tm.group(3) if tm.group(3) is not None else tm.group(2)
             if key in ("out", "name"):
                 continue
-            if val.startswith("$"):
+            if key != "lora" and val.startswith("$"):
                 ref = val[1:]
                 if ref not in outputs:
                     raise gr.Error(t(f"Строка {ln}: шаг ${ref} ещё не определён выше.",
@@ -679,8 +706,11 @@ def parse_recipe(text, used=None):
                 except ValueError:
                     p, s = val, "1"
                 if p.startswith("$"):
-                    used.add(p[1:])
-                    p = outputs.get(p[1:], p)
+                    ref = p[1:]
+                    if ref not in outputs:
+                        raise gr.Error(t(f"Строка {ln}: неизвестный шаг {p}", f"Line {ln}: unknown step {p}"))
+                    used.add(ref)
+                    p = outputs[ref]
                 elif not Path(p).is_absolute():
                     p = find_in_dirs(p, [SET["lora_dir"]], ln, "LoRA")
                 val = f"{p}:{s}"
@@ -691,6 +721,9 @@ def parse_recipe(text, used=None):
         if cmd == "cross" and has_preset and "--map-source" not in args:
             args += ["--map-source", "spec"]
         out = out_path(name, "", folder=(Path(SET["lora_dir"]) if cmd == "extract" else None))
+        if any(os.path.normcase(os.path.realpath(out)) == os.path.normcase(os.path.realpath(old))
+               for old in outputs.values()):
+            raise gr.Error(t(f"Повтор выходного пути: {out}", f"Duplicate output: {out}"))
         outputs[name] = out
         steps.append((name, args + ["--out", out], out))
     if not steps:
@@ -775,6 +808,13 @@ def switch_lang(v):
 
     threading.Timer(0.8, restart).start()
     return gr.update()
+
+
+def source_selector():
+    return gr.Radio([("Auto", "auto"), ("2B", "28"), ("2.9B", "40")], value="auto",
+                    label=t("Исходная архитектура LoRA", "Source LoRA architecture"),
+                    info=t("Для частичной LoRA выбери исходную модель. Выбор действует на весь список.",
+                           "For partial adapters select the original model. Applies to the entire list."))
 
 
 def build():
@@ -883,6 +923,7 @@ def build():
                                                t("Сила", "Strength")],
                                       datatype=["str", "number"], value=[["", 1.0]],
                                       col_count=(2, "fixed"), interactive=True, label=t("Список LoRA", "LoRA list"))
+                b_source = source_selector()
                 with gr.Row():
                     b_cap = gr.Slider(0, 0.3, value=0, step=0.01, label=t("Ограничитель изменения слоя", "Layer change limiter"),
                                       info=t("0 = выкл. 0.03–0.08 — защита от «пережарки», когда вшиваешь несколько LoRA",
@@ -957,6 +998,7 @@ def build():
                                                t("Сила", "Strength")],
                                       datatype=["str", "number"], value=[["", 0.5]],
                                       col_count=(2, "fixed"), interactive=True, label=t("Список LoRA", "LoRA list"))
+                j_source = source_selector()
                 j_deep = gr.Textbox(label=t("Множители по блокам и слоям (для всех LoRA)", "Multipliers per block and layer (all LoRAs)"),
                                     placeholder="1, L00-L13:*:0.5, adapter:*:0", info=DEEP_INFO)
                 with gr.Row():
@@ -985,6 +1027,7 @@ def build():
                                           multiselect=True, value=[], allow_custom_value=True, filterable=True, scale=3)
                     mlds.append(v_files)
                     v_folder = gr.Textbox(label=t("…или вся папка", "…or a whole folder"), scale=2)
+                v_source = source_selector()
                 with gr.Row():
                     v_to = gr.Radio([(t("авто (в другую)", "auto (to the other one)"), "auto"), ("2B → 2.9B", "40"),
                                      ("2.9B → 2B", "28")], value="auto", label=t("Направление", "Direction"))
@@ -1240,13 +1283,13 @@ def build():
         m_go.click(do_merge, [mA, mB, mC, m_ms, m_adaln, m_nonb, m_blk, m_name, m_dtype, m_dry,
                               e_out, e_adaln, m_deep, m_mode, m_dens, m_seed], LP)
         b_add.click(add_lora_row, [b_rows, b_pick, b_str], b_rows)
-        b_go.click(do_bake, [bM, b_rows, b_deep, b_cap, b_mins, b_name, b_dtype, b_dry, b_grid], LP)
+        b_go.click(do_bake, [bM, b_rows, b_deep, b_cap, b_mins, b_name, b_dtype, b_dry, b_grid, b_source], LP)
         x_go.click(do_extract, [xT, xB, x_rank, x_ra, x_deep, x_nonb, x_clamp, x_dev, x_name, x_dtype, x_dry], LP
                    ).then(lambda d: gr.update(choices=scan_files(d)), lora_dir, b_pick)
         j_add.click(add_lora_row, [j_rows, j_pick, j_str], j_rows)
-        j_go.click(do_lora_merge, [j_rows, j_deep, j_mode, j_rank, j_dev, j_name, j_dtype, j_dry], LP
+        j_go.click(do_lora_merge, [j_rows, j_deep, j_mode, j_rank, j_dev, j_name, j_dtype, j_dry, j_source], LP
                    ).then(lambda d: gr.update(choices=scan_files(d)), lora_dir, b_pick)
-        v_go.click(do_convert, [v_files, v_folder, v_to, v_mins, v_out], LP
+        v_go.click(do_convert, [v_files, v_folder, v_to, v_mins, v_out, v_source], LP
                    ).then(lambda d: gr.update(choices=scan_files(d)), lora_dir, b_pick)
         models_dir.change(lambda d: d, models_dir, a_pdir)
         a_pbuild.click(do_profiles_build, [a_pdir, a_preb], LP).then(profiles_summary, None, a_pinfo)
