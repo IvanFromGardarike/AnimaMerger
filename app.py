@@ -356,21 +356,36 @@ def apply_recommendation(result, a, b, c, target, per_block):
 
 
 def do_merge(a, b, c, ms, m_adaln, m_nonblock, block_m, name, dtype, dry, out_pat, adaln_pat, deep,
-             mode, density, seed):
+             mode, density, seed, preflight=False):
     need((a, "A"), (b, "B"), (c, "C"))
     mode = (mode or "add").split()[0]
-    jobs = []
-    for m in parse_ms(ms):
-        args = ["merge", "--a", a, "--b", b, "--c", c, *mult_args(m, m_adaln, m_nonblock, block_m, deep),
-                "--mode", mode, "--density", str(density), "--seed", str(int(seed or 0))]
-        if dry:
-            args.append("--dry-run")
-        else:
-            base = strip_ext((name or "").strip() or f"{stem(b)}__on__{stem(a)}")
-            suffix = f"_{mode}" if mode != "add" and not (name or "").strip() else ""
-            args += ["--out", out_path(f"{base}{suffix}_M{fmt_m(m)}", "")]
-        jobs.append(args + dtype_args(dtype) + expert_args(out_pat, adaln_pat))
-    yield from plain(jobs)
+    values = parse_ms(ms)
+    args = ["merge", "--a", a, "--b", b, "--c", c,
+            "--mode", mode, "--density", str(density), "--seed", str(int(seed or 0))]
+    if preflight:
+        args.append("--preflight")
+    elif dry:
+        args.append("--dry-run")
+    base = strip_ext((name or "").strip() or f"{stem(b)}__on__{stem(a)}")
+    suffix = f"_{mode}" if mode != "add" and not (name or "").strip() else ""
+    common = mult_args(values[0], m_adaln, m_nonblock, block_m, "")
+    if len(values) == 1:
+        args += common
+    else:
+        args += common[2:]  # --grid supplies each M
+    if deep and deep.strip():
+        args += ["--deep", " ".join(deep.split())]
+    for m in values:
+        path = out_path(f"{base}{suffix}_M{fmt_m(m)}", "") if preflight or not dry else "-"
+        if len(values) > 1:
+            args += ["--grid", str(m), path]
+        elif preflight or not dry:
+            args += ["--out", path]
+    yield from plain([args + dtype_args(dtype) + expert_args(out_pat, adaln_pat)])
+
+
+def preflight_merge(*inputs):
+    yield from do_merge(*inputs, preflight=True)
 
 
 def do_map(small, large, source, inserted, preset, keep, name, sample, out_pat, adaln_pat):
@@ -958,6 +973,7 @@ def build():
                                         placeholder="0, L16-L27:mlp.layer1 mlp.layer2:{M}, adapter:*:0", info=DEEP_INFO)
                 with gr.Row():
                     m_dry = gr.Checkbox(label=t("Пробный прогон (не сохранять)", "Dry run (don't save)"))
+                    m_check = gr.Button(t("Проверить без записи", "Check without saving"))
                     m_go = gr.Button(t("▶ Смержить", "▶ Merge"), variant="primary")
 
             # ---------------- bake
@@ -1344,8 +1360,10 @@ def build():
         auto_go.click(preview_m, auto_inputs, [auto_state, auto_summary, auto_table, log, prog])
         auto_apply.click(apply_recommendation, [auto_state, *auto_inputs, auto_blocks],
                          [m_ms, m_blk, m_mode, m_adaln, m_nonb, m_deep])
-        m_go.click(do_merge, [mA, mB, mC, m_ms, m_adaln, m_nonb, m_blk, m_name, m_dtype, m_dry,
-                              e_out, e_adaln, m_deep, m_mode, m_dens, m_seed], LP)
+        merge_inputs = [mA, mB, mC, m_ms, m_adaln, m_nonb, m_blk, m_name, m_dtype, m_dry,
+                        e_out, e_adaln, m_deep, m_mode, m_dens, m_seed]
+        m_go.click(do_merge, merge_inputs, LP)
+        m_check.click(preflight_merge, merge_inputs, LP)
         b_add.click(add_lora_row, [b_rows, b_pick, b_str], b_rows)
         b_go.click(do_bake, [bM, b_rows, b_deep, b_cap, b_mins, b_name, b_dtype, b_dry, b_grid, b_source], LP)
         x_go.click(do_extract, [xT, xB, x_rank, x_ra, x_deep, x_nonb, x_clamp, x_dev, x_name, x_dtype, x_dry, x_energy], LP
