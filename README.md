@@ -18,6 +18,17 @@ Everything runs on your machine. Source files are only read; results are always 
 
 Set your models, LoRA and output folders at the top and press **Refresh lists**. Folders are remembered in `settings.json`. The language switch (English / Русский) is at the top right; the app restarts itself to apply it.
 
+## AnimaMerger Desktop 0.1
+
+After normal installation, run `desktop.bat` on Windows or `sh desktop.sh` on Linux. On first launch these scripts install PySide6 Essentials and psutil into the project venv. For manual setup in the activated environment run `python -m pip install -r requirements-desktop.txt`, then `python desktop.py`. Language follows application settings or ANIMA_LANG (ru/en).
+
+1. Select a Library folder, refresh and assign checkpoints to A, B and C. LoRAs are listed for reference only.
+2. Choose a merge mode, output dtype and a new filename. Enter one M or space-separated values such as `0.25 0.5 0.75`. Grid outputs get an M suffix.
+3. Estimate resources, run preflight or enqueue the merge. Each action is a separate job. Check the preflight result before submitting the merge.
+4. Select a Queue row to read logs, change priority, cancel or resume held jobs after restart. Finish or cancel work before closing.
+
+Desktop uses the same CLI and scheduler as Gradio. Local history and paths are stored separately in `desktop_queue.json`. Avoid simultaneous heavy jobs or identical output names across clients. The sidebar shows system CPU, RAM and free output disk space. Use Gradio or CLI for Auto M, LoRA operations, Cross and HTML reports.
+
 ## What it does
 
 | Tab | What for |
