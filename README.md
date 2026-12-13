@@ -1,4 +1,4 @@
-# Anima Merger 1.1
+# Anima Merger 1.5
 
 A local tool for **Anima** image models (2B, 28 blocks, and 2.9B, 40 blocks): merging, baking and extracting LoRAs, porting fine-tunes between 2B and 2.9B, converting LoRA files, and **analyzing** models and LoRAs with visual HTML reports.
 
