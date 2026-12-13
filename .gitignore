@@ -11,3 +11,6 @@ maps/
 profiles/
 /task_queue.json
 /task_queue.json.tmp
+/desktop_queue.json
+/desktop_queue.json.tmp
+/desktop_queue.lock
