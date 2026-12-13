@@ -16,6 +16,8 @@ Commands:
 Usage: python anima_merger.py <command> --help
 """
 import argparse
+from contextlib import ExitStack, contextmanager, nullcontext
+from pathlib import Path
 import math
 import tempfile
 import shutil
@@ -245,8 +247,9 @@ class DeltaStats:
         self.b2 = 0.0
         self.n = 0
 
-    def add(self, b, c):
-        d = (b - c)
+    def add(self, b, c, d=None):
+        if d is None:
+            d = b - c
         self.d2 += float((d * d).sum())
         self.b2 += float((b * b).sum())
         self.n += 1
@@ -279,10 +282,7 @@ _ST_DTYPE = {
 }
 
 
-def save_with_progress(tensors, out_path, metadata=None, *, read_tensor=None):
-    """Write .safetensors one tensor at a time with progress (safetensors' save_file builds
-    the whole file in memory and stays silent). Publish only a complete, new file."""
-    check_outputs([out_path])
+def tensor_header(tensors, metadata):
     names = list(tensors)
     header, off = {}, 0
     for n in names:
@@ -297,59 +297,91 @@ def save_with_progress(tensors, out_path, metadata=None, *, read_tensor=None):
         header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
     hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
     hb += b" " * (-len(hb) % 8)
-    total = off
-    folder = os.path.dirname(os.path.abspath(out_path))
-    required = total + len(hb) + 8
-    free = shutil.disk_usage(folder).free
-    if free < required:
-        raise OSError(t(f"Недостаточно места. Нужно {required} байт, доступно {free}.",
-                        f"Insufficient disk space. Need {required} bytes, available {free}."))
-    t0 = time.time()
-    prog = Progress(max(1, total // (1 << 20)), t("Запись файла", "Writing file"))
-    done_mb = 0
-    done = 0
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=folder, suffix=".part", delete=False) as f:
-            tmp = f.name
-            f.write(len(hb).to_bytes(8, "little"))
-            f.write(hb)
-            for n in names:
-                value = tensors[n] if read_tensor is None else read_tensor(n)
-                spec = tensors[n]
-                if value.dtype != spec.dtype or value.shape != spec.shape:
-                    raise ValueError(f"Unexpected output shape or dtype: {n}")
-                tt = value.detach().contiguous().reshape(-1)
-                if tt.numel():
-                    if tt.is_floating_point():
-                        for chunk in tt.split(1 << 22):
-                            if not torch.isfinite(chunk.float() if tt.element_size() == 1 else chunk).all():
-                                raise ValueError(f"NaN/Inf: {n} ({tt.dtype})")
-                    f.write(memoryview(tt.view(torch.uint8).numpy()))
-                    if tt.is_floating_point():
-                        del chunk
-                done += tt.numel() * tt.element_size()
-                del value, tt
-                mb = done >> 20
-                if mb > done_mb:
-                    prog.step(mb - done_mb)
-                    done_mb = mb
-        # Atomic publication without replacing a file created by another job.
-        if os.name == "nt":
-            os.rename(tmp, out_path)
-            tmp = None
-        else:
-            os.link(tmp, out_path)
-    finally:
-        if tmp is not None:
-            try:
-                os.remove(tmp)
-            except FileNotFoundError:
-                pass
+    return len(hb).to_bytes(8, "little") + hb
+
+
+def check_capacity(paths, sizes):
+    check_outputs(paths)
+    volumes = {}
+    for path, size in zip(paths, sizes):
+        folder = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+        device = os.stat(folder).st_dev
+        if not os.path.isdir(folder) or not os.access(folder, os.W_OK):
+            raise PermissionError(folder)
+        volumes.setdefault(device, [folder, 0])[1] += size
+    for folder, required in volumes.values():
+        free = shutil.disk_usage(folder).free
+        log(t(f"Диск {folder}: нужно {required:,} байт, доступно {free:,}.",
+              f"Disk {folder}: need {required:,} bytes, available {free:,}."))
+        if free < required:
+            raise OSError(t("Недостаточно места.", "Insufficient disk space."))
+
+
+def validate_tensor(name, value, spec):
+    if value.dtype != spec.dtype or value.shape != spec.shape:
+        raise ValueError(f"Unexpected output shape or dtype: {name}")
+    flat = value.detach().contiguous().reshape(-1)
+    if flat.is_floating_point():
+        for chunk in flat.split(1 << 22):
+            if not torch.isfinite(chunk.float() if flat.element_size() == 1 else chunk).all():
+                raise ValueError(f"NaN/Inf: {name} ({flat.dtype})")
+    return flat
+
+
+@contextmanager
+def staged_outputs(paths, headers):
+    """Keep results private until all streams have been computed and closed."""
+    with ExitStack() as cleanup:
+        with ExitStack() as handles:
+            files = []
+            for path, header in zip(paths, headers):
+                folder = os.path.dirname(os.path.abspath(path))
+                f = handles.enter_context(tempfile.NamedTemporaryFile(dir=folder, suffix=".part", delete=False))
+                cleanup.callback(Path(f.name).unlink, missing_ok=True)
+                files.append(f)
+                f.write(header)
+            yield files
+        check_outputs(paths)
+        for f, path in zip(files, paths):
+            if os.name == "nt":
+                os.rename(f.name, path)
+            else:
+                os.link(f.name, path)
+
+
+def write_batch(specs, paths, metadata, produce, *, dry=False, preflight=False):
+    """Produce one tensor per variant in order. Never materialize the full grid."""
+    total = sum(v.numel() * v.element_size() for v in specs.values())
+    headers = []
+    if not dry or preflight:
+        headers = [tensor_header(specs, md) for md in metadata]
+        check_capacity(paths, [total + len(h) for h in headers])
+    start = time.monotonic()
+    label = t("Проверка", "Checking") if dry else t("Запись", "Writing")
+    prog = Progress(len(specs), label)
+    with (nullcontext(None) if dry else staged_outputs(paths, headers)) as streams:
+        for name, spec in specs.items():
+            count = 0
+            for i, value in enumerate(produce(name)):
+                flat = validate_tensor(name, value, spec)
+                if streams is not None and flat.numel():
+                    streams[i].write(memoryview(flat.view(torch.uint8).numpy()))
+                count += 1
+                del flat, value
+            if count != len(paths):
+                raise ValueError(f"{name}: expected {len(paths)} outputs, got {count}")
+            prog.step()
     prog.finish()
-    el = max(time.time() - t0, 1e-6)
-    log(t(f"  записано {total / 2**30:.2f} ГБ за {el:.0f} с ({total / 2**20 / el:.0f} МБ/с)",
-          f"  wrote {total / 2**30:.2f} GB in {el:.0f} s ({total / 2**20 / el:.0f} MB/s)"))
+    if not dry:
+        elapsed = time.monotonic() - start
+        log(t(f"Записано {len(paths)} файлов за {elapsed:.2f} с.",
+              f"Wrote {len(paths)} file(s) in {elapsed:.2f} s."))
+
+
+def save_with_progress(tensors, out_path, metadata=None, *, read_tensor=None):
+    def produce(name):
+        yield tensors[name] if read_tensor is None else read_tensor(name)
+    write_batch(tensors, [out_path], [metadata], produce)
 
 
 def save(out_tensors, out_path, metadata, info, *, read_tensor=None):
@@ -480,11 +512,9 @@ def cmd_merge(args):
         raise SystemExit(t("Число блоков у A, B и C разное. Для 2B <-> 2.9B используй команду cross.",
                            "A, B and C have different block counts. Use the cross command for 2B <-> 2.9B."))
 
-    mult = Mults(args)
-    warn_rule_overlap(mult.deep, A.blocks[0])
+    preflight = getattr(args, "preflight", False)
+    variants = getattr(args, "grid", None) or [(args.m, args.out)]
     stats = DeltaStats()
-    changed = skipped = 0
-    gen = torch.Generator().manual_seed(args.seed)
     if args.mode != "add":
         log(t("Режим: ", "Mode: ") + args.mode + (f", density={args.density}" if args.mode in ("topk", "dare") else "")
             + (f", proj={args.proj}" if args.mode == "ortho_delta" else ""))
@@ -505,50 +535,97 @@ def cmd_merge(args):
         log("@@AUTO " + json.dumps(result, allow_nan=False))
         return
     by_key = {key: nk for nk, key in nA.items()}
-
-    def merged_tensor(ka):
-        nonlocal changed, skipped
-        nk = by_key[ka]
-        ta = A.get(ka)
-        kb, kc = nB.get(nk), nC.get(nk)
-        m = mult.for_block(nk[1], nk[2]) if nk[0] == "b" else mult.for_other(nk[1])
-        if kb is None or kc is None or m == 0:
-            if kb is None or kc is None:
-                skipped += 1
-            return cast(ta, ta, args.save_dtype)
-        tb, tc = B.get(kb), C.get(kc)
-        if not (ta.shape == tb.shape == tc.shape):
-            log(t("  форма не совпадает, пропуск: ", "  shape mismatch, skipped: ") +
-                f"{ka} {tuple(ta.shape)} {tuple(tb.shape)} {tuple(tc.shape)}")
-            skipped += 1
-            return cast(ta, ta, args.save_dtype)
-        tbf, tcf = tb.float(), tc.float()
-        if nk[0] == "b":
-            stats.add(tbf, tcf)
-        res = apply_mode(ta.float(), tbf - tcf, m, args.mode, args.density, gen, c=tcf, proj=args.proj) \
-            if ta.dim() >= 2 else ta.float() + m * (tbf - tcf)
-        changed += 1
-        return cast(res, ta, args.save_dtype)
-
-    if args.dry_run:
-        prog = Progress(len(by_key), t("Мердж", "Merge"))
-        for key in by_key:
-            merged_tensor(key)
-            prog.step()
-    else:
+    mults, generators, paths, metadata = [], [], [], []
+    for value, path in variants:
+        m = float(value)
+        deep = args.deep.replace("{M}", f"{m:g}")
+        mult = Mults(argparse.Namespace(**{**vars(args), "m": m, "deep": deep}))
+        if not mults:
+            warn_rule_overlap(mult.deep, A.blocks[0])
+        mults.append(mult)
+        generators.append(torch.Generator().manual_seed(args.seed))
+        paths.append(path)
         info = {
             "mode": "merge", "formula": "A + (B - C) * M", "delta_mode": args.mode, "density": args.density,
             "proj": args.proj if args.mode == "ortho_delta" else None,
-            "A": args.a, "B": args.b, "C": args.c, "M": args.m,
-            "m_adaln": mult.m_adaln, "m_nonblock": mult.m_nonblock, "block_m": args.block_m, "deep": args.deep}
-        save(output_specs(A, by_key, args.save_dtype), args.out, A.metadata, info, read_tensor=merged_tensor)
+            "A": args.a, "B": args.b, "C": args.c, "M": m,
+            "m_adaln": mult.m_adaln, "m_nonblock": mult.m_nonblock, "block_m": args.block_m, "deep": deep}
+        if args.mode == "dare":
+            info["seed"] = args.seed
+        metadata.append({**(A.metadata or {}), "anima_merger": json.dumps(info, ensure_ascii=False)})
 
+    changed = [0] * len(paths)
+    counts = Counter()
+    examples = []
+    relative = defaultdict(lambda: [0., 0.])
+
+    def produce(ka):
+        nk = by_key[ka]
+        ta = A.get(ka)
+        kb, kc = nB.get(nk), nC.get(nk)
+        factors = [mult.for_block(nk[1], nk[2]) if nk[0] == "b" else mult.for_other(nk[1])
+                   for mult in mults]
+        reason = None
+        if kb is None or kc is None:
+            reason = "missing"
+        elif not (ta.shape == B.shape(kb) == C.shape(kc)):
+            reason = "shape"
+        if reason:
+            counts[reason] += 1
+            if len(examples) < 8:
+                examples.append(f"{reason}: {ka}")
+        if reason or (not preflight and not any(factors)):
+            for _ in paths:
+                yield cast(ta, ta, args.save_dtype)
+            return
+        af = ta.float()
+        bf, cf = B.get(kb).float(), C.get(kc).float()
+        delta = bf - cf
+        if nk[0] == "b":
+            stats.add(bf, cf, delta)
+        if preflight:
+            for label, tensor in (("A", af), ("B", bf), ("C", cf), ("B-C", delta)):
+                if not torch.isfinite(tensor).all():
+                    raise ValueError(f"NaN/Inf: {label} {ka}")
+            if nk[0] == "b":
+                relative[nk[1]][0] += float(af.norm()) ** 2
+                relative[nk[1]][1] += float(delta.norm()) ** 2
+                counts["conflict"] += int(float(((af - cf) * delta).sum()) < 0)
+                counts["blocks"] += 1
+        for i, factor in enumerate(factors):
+            if factor == 0:
+                yield cast(ta, ta, args.save_dtype)
+                continue
+            result = apply_mode(af, delta, factor, args.mode, args.density, generators[i],
+                                c=cf, proj=args.proj) if ta.dim() >= 2 else af + factor * delta
+            changed[i] += 1
+            yield cast(result, ta, args.save_dtype)
+            del result
+
+    specs = output_specs(A, by_key, args.save_dtype)
+    write_batch(specs, paths, metadata, produce, dry=args.dry_run or preflight, preflight=preflight)
     stats.report("B - C")
-    log(t(f"Изменено тензоров: {changed}, оставлено как в A (нет пары/форма/M=0): {skipped}",
-          f"Changed tensors: {changed}, kept from A (no pair/shape/M=0): {skipped}"))
-    if args.dry_run:
-        log(t("dry-run: файл не сохранён.", "dry-run: nothing saved."))
-        return
+    for example in examples:
+        log("  " + example)
+    if preflight or counts["missing"] or counts["shape"]:
+        log(t("Пропущено (остались веса A). Нет пары / другая форма: ",
+              "Skipped (kept A). Missing / shape mismatch: ") + f"{counts['missing']} / {counts['shape']}")
+    if preflight:
+        log(t("Проверены совместимые веса и конечность результатов. Противоположные направления (A−C, B−C): ",
+              "Checked matched weights and finite outputs. Opposing directions (A−C, B−C): ")
+            + f"{counts['conflict']} / {counts['blocks']}")
+        strongest = sorted(((math.sqrt(d / a) if a else (math.inf if d else 0.), i)
+                            for i, (a, d) in relative.items()), reverse=True)[:5]
+        log(t("Самые сильные блоки", "Largest block deltas") + " ‖B−C‖/‖A‖: "
+            + ", ".join(f"L{i}: {ratio:.2%}" for ratio, i in strongest))
+    for (m, path), count in zip(variants, changed):
+        if not count:
+            log(t("ВНИМАНИЕ: ни к одному тензору не применена дельта.",
+                  "WARNING: no tensor received a delta."))
+        log(f"M={m} · {path or '-'} · " + t("Применён множитель: ", "Nonzero multiplier: ")
+            + f"{count}/{len(by_key)}")
+    if args.dry_run or preflight:
+        log(t("Файлы не записаны.", "No files written."))
 
 
 # -------------------------------------------------------------- block map -----
@@ -1014,6 +1091,11 @@ def main():
                           "ortho_delta: share of the part matching A to remove (1 = all, 0 = same as add)"))
     add_mult_args(p)
     add_common(p)
+    p.set_defaults(m=None)
+    p.add_argument("--grid", nargs=2, action="append", metavar=("M", "PATH"),
+                   help=t("Повторяй для каждого варианта вместо --m и --out", "Repeat per variant instead of --m and --out"))
+    p.add_argument("--preflight", action="store_true",
+                   help=t("Проверить мердж без записи", "Check the merge without writing files"))
     p.add_argument("--recommend", type=float, metavar="PERCENT",
                    help=t("Рассчитать M для Add без записи модели", "Estimate Add M without writing a model"))
     p.set_defaults(func=cmd_merge)
@@ -1068,11 +1150,26 @@ def main():
     analysis.add_parsers(sub)
 
     args = ap.parse_args()
+    grid = getattr(args, "grid", None)
+    if grid:
+        if args.out or args.recommend is not None or args.m is not None:
+            ap.error("--grid replaces --out and --m and cannot be used with --recommend")
+        try:
+            args.grid = [(float(m), path) for m, path in grid]
+        except ValueError:
+            ap.error("--grid M PATH")
+        if not all(math.isfinite(m) for m, _ in args.grid):
+            ap.error("--grid: NaN/Inf")
+    if args.cmd == "merge" and args.m is None:
+        args.m = 1.0
+    if getattr(args, "preflight", False):
+        if args.recommend is not None or not (args.out or grid):
+            ap.error("--preflight requires --out or --grid, without --recommend")
     if getattr(args, "recommend", None) is not None:
         if not 0 < args.recommend <= 100 or args.out:
             ap.error("--recommend requires 0 < PERCENT <= 100 and no --out")
         args.dry_run = True
-    if args.cmd in ("merge", "cross", "bake", "extract", "lora-merge") and not args.dry_run and not args.out:
+    if args.cmd in ("merge", "cross", "bake", "extract", "lora-merge") and not args.dry_run and not args.out and not grid:
         ap.error(t("укажи --out (или --dry-run)", "give --out (or --dry-run)"))
     if not 0 < getattr(args, "density", 1) <= 1:
         ap.error("0 < density <= 1")
@@ -1083,7 +1180,7 @@ def main():
     if args.cmd in ("merge", "cross", "bake", "extract", "lora-merge", "map"):
         outputs = [getattr(args, "save_map", None)]
         if not getattr(args, "dry_run", False):
-            outputs.append(args.out)
+            outputs.extend([path for _, path in args.grid] if grid else [args.out])
         try:
             check_outputs(p for p in outputs if p)
         except FileExistsError as exc:
