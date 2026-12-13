@@ -386,6 +386,107 @@ class MergerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             app.apply_balance(state, *inputs)
 
+    def parent_model(self, name, value, prefix="", width=3):
+        path = self.root / (name + ".safetensors")
+        path.parent.mkdir(exist_ok=True, parents=True)
+        save_file({prefix + "blocks.0.q.weight": torch.full((width,), float(value)),
+                   prefix + "blocks.1.q.weight": torch.ones(3)}, str(path))
+        return str(path)
+
+    def suggestions(self, target, exact=True):
+        import analysis
+        import json
+        import profiles
+        with patch.object(analysis, "log") as log, patch.object(profiles, "ROOT", self.root):
+            self.cli(["parent", "--suggest", "--target", target, "--cands", str(self.root),
+                      "--device", "cpu"] + (["--exact"] if exact else []))
+            return json.loads(log.call_args.args[0].removeprefix("@@PARENT "))
+
+    def test_parent_filters_and_cache(self):
+        target = self.parent_model("target", 10.)
+        self.parent_model("copy", 10.)
+        self.parent_model("wrong-shape", 10., width=4)
+        self.parent_model("nonfinite", float("nan"))
+        save_file({"blocks.1.q.weight": torch.ones(3)}, str(self.root / "partial.safetensors"))
+        near = self.parent_model("one/base", 9.9, "net.")
+        far = self.parent_model("two/base", 9., "diffusion_model.")
+        exact = self.suggestions(target)
+        self.assertEqual(exact["suggested"], near)
+        self.assertEqual([x["path"] for x in exact["ranking"]], [near, far])
+        self.assertEqual(exact["ranking"][0]["unchanged"], 1)
+        self.assertAlmostEqual(exact["gap"], 10., places=3)
+        cached = self.suggestions(target, exact=False)
+        self.assertEqual(cached["ranking"], exact["ranking"])
+        with patch("profiles.build", side_effect=AssertionError("unexpected rebuild")):
+            self.assertEqual(self.suggestions(target, exact=False), cached)
+
+    def test_existing_parent_report_with_reference(self):
+        import analysis
+        target = self.parent_model("target", 10.)
+        reference = self.parent_model("reference", 5.)
+        near = self.parent_model("near", 9.5)
+        with patch.object(analysis.Report, "save", autospec=True) as saved:
+            self.cli(["parent", "--target", target, "--cands", near,
+                      "--base", reference, "--exact", "--device", "cpu"])
+        report = saved.call_args.args[0]
+        self.assertEqual(report.data["ranking"][0]["candidate"], near)
+        self.assertAlmostEqual(report.data["ranking"][0]["ratio"], 0.1)
+
+    def test_parent_ambiguous(self):
+        target = self.parent_model("target", 10.)
+        self.parent_model("only", 9.)
+        result = self.suggestions(target)
+        self.assertEqual(result["reason"], "single")
+        self.assertIsNone(result["suggested"])
+        self.parent_model("sibling", 11.)
+        result = self.suggestions(target)
+        self.assertEqual(result["reason"], "tie")
+        self.assertIsNone(result["suggested"])
+
+    def test_parent_distant(self):
+        target = self.parent_model("target", 10.)
+        self.parent_model("far", 6.)
+        self.parent_model("farther", 1.)
+        result = self.suggestions(target)
+        self.assertIsNone(result["suggested"])
+        self.assertEqual(result["reason"], "distant")
+
+    def test_parent_only_copies(self):
+        target = self.parent_model("target", 10.)
+        self.parent_model("copy", 10.)
+        with self.assertRaises(SystemExit):
+            self.suggestions(target)
+
+    def test_parent_sparse_change_outside_sketch(self):
+        import profiles
+        key = "blocks.0.q.weight"
+        x = torch.ones(profiles.SKETCH * 3)
+        unseen = next(iter(set(range(x.numel())) - set(profiles._sample_idx(key, x.numel()).tolist())))
+        target = str(self.root / "target.safetensors")
+        other = str(self.root / "parent.safetensors")
+        save_file({key: x}, target)
+        x[unseen] += 1
+        save_file({key: x}, other)
+        result = self.suggestions(target, exact=False)
+        self.assertEqual(result["ranking"][0]["path"], other)
+        self.assertGreater(result["ranking"][0]["distance_pct"], 0)
+
+    def test_parent_ui_and_stale_selection(self):
+        target = self.parent_model("B", 10.)
+        near = self.parent_model("near", 9.9)
+        self.parent_model("far", 9.)
+        inputs = [target, [], str(self.root), True]
+        with patch.object(app.gr, "update", create=True, side_effect=lambda **kw: kw):
+            state, _, rows, dropdown, log, _ = list(app.preview_parent(*inputs))[-1]
+        self.assertEqual(dropdown["value"], near, log)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(app.apply_parent(state, near, *inputs), near)
+        with self.assertRaises(ValueError):
+            app.apply_parent(state, target, *inputs)
+        self.parent_model("extra", 9.99)
+        with self.assertRaises(ValueError):
+            app.apply_parent(state, near, *inputs)
+
     def test_grid(self):
         with patch.object(app, "plain", side_effect=lambda jobs: jobs):
             jobs = list(app.do_bake("base", [["style", 1]], "", 0, 0, "x"*180, None, False, "0.5,1"))
