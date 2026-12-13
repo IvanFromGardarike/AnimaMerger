@@ -21,7 +21,7 @@ from pathlib import Path
 import math
 import tempfile
 import shutil
-from amutil import check_outputs, scale_auto_m
+from amutil import check_outputs, scale_auto_m, lineage_metadata
 import json
 import os
 import re
@@ -384,8 +384,10 @@ def save_with_progress(tensors, out_path, metadata=None, *, read_tensor=None):
     write_batch(tensors, [out_path], [metadata], produce)
 
 
-def save(out_tensors, out_path, metadata, info, *, read_tensor=None):
+def save(out_tensors, out_path, metadata, info, *, read_tensor=None, sources=()):
     md = dict(metadata or {})
+    if sources:
+        md["anima_lineage"] = lineage_metadata(sources)
     md["anima_merger"] = json.dumps(info, ensure_ascii=False)
     md = {str(k): str(v) for k, v in md.items()}
     log(t(f"\nСохраняю {out_path} ({len(out_tensors)} тензоров)...",
@@ -661,6 +663,7 @@ def cmd_merge(args):
         log("@@AUTO " + json.dumps(result, allow_nan=False))
         return
     by_key = {key: nk for nk, key in nA.items()}
+    lineage = lineage_metadata([("A", args.a, A.metadata), ("B", args.b, B.metadata), ("C", args.c, C.metadata)])
     mults, generators, paths, metadata = [], [], [], []
     for value, path in variants:
         m = float(value)
@@ -682,7 +685,8 @@ def cmd_merge(args):
             info.update(formula="A + M * SVD(B-C)", svd_rank=args.svd_rank)
         if args.mode in ("dare", "dare_ties", "svd_delta"):
             info["seed"] = args.seed
-        metadata.append({**(A.metadata or {}), "anima_merger": json.dumps(info, ensure_ascii=False)})
+        metadata.append({**(A.metadata or {}), "anima_lineage": lineage,
+                         "anima_merger": json.dumps(info, ensure_ascii=False)})
 
     changed = [0] * len(paths)
     counts = Counter()
@@ -1143,7 +1147,9 @@ def cmd_cross(args):
         "map_source": mp["source"], "small_to_large": s2l,
         "M": args.m, "m_adaln": mult.m_adaln, "m_nonblock": mult.m_nonblock,
         "m_inserted": args.m_inserted, "inserted_source": args.inserted_source,
-        "fold_inserted": args.fold_inserted, "block_m": args.block_m, "deep": args.deep})
+        "fold_inserted": args.fold_inserted, "block_m": args.block_m, "deep": args.deep},
+         sources=[("target", args.target, T.metadata), ("ft", args.ft, F.metadata),
+                  ("ft_base", args.ft_base, FB.metadata)])
 
 
 # ---------------------------------------------------------------- info ----

@@ -20,7 +20,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from amutil import (t, log, Progress, pick_device, PREFIXES, short, unique_labels, ltype, read_header, file_kind)
+from amutil import (read_lineage, t, log, Progress, pick_device, PREFIXES, short, unique_labels, ltype, read_header, file_kind)
 from report import Report
 import profiles
 
@@ -856,6 +856,9 @@ def cmd_blocks(args):
 # --------------------------------------------------------------------- meta --
 
 TRAIN_KEYS = [
+    ("ss_new_sd_model_hash", "base SHA-256", "SHA-256 базы"),
+    ("ss_sd_model_hash", "legacy base hash", "старый хеш базы"),
+    ("ss_base_model_version", "base version", "версия базы"),
     ("ss_sd_model_name", "base model", "базовая модель"), ("ss_network_module", "network", "сеть"),
     ("ss_network_dim", "dim", "dim"), ("ss_network_alpha", "alpha", "alpha"),
     ("ss_network_args", "network args", "network args"), ("ss_learning_rate", "LR", "LR"),
@@ -920,6 +923,18 @@ def cmd_meta(args):
         title = meta.get("modelspec.title")
         if title or meta.get("modelspec.author"):
             R.note(" · ".join(x for x in (title, meta.get("modelspec.author"), meta.get("modelspec.date")) if x))
+        lineage, partial = read_lineage(meta)
+        if lineage:
+            R.h3(t("Происхождение и обучение источников", "Source lineage and training"))
+            R.table([t("Через", "Via"), t("Роль", "Role"), t("Файл", "File"), t("Операция", "Operation"),
+                     "M", t("База", "Base"), t("Эпоха", "Epoch"), t("Шаги", "Steps"), "Dim", "SHA-256"],
+                    [[r.get("via", "—"), r.get("role", ""), r["file"], r.get("delta_mode", r.get("mode", "")),
+                      r.get("M", ""), r.get("ss_sd_model_name", ""), r.get("ss_epoch", ""), r.get("ss_steps", ""),
+                      r.get("ss_network_dim", r.get("rank", "")), r.get("ss_new_sd_model_hash", "")]
+                     for r in lineage])
+            if partial:
+                R.note(t("История сокращена.", "History truncated."))
+            R.data.setdefault("lineage", {})[p] = {"sources": lineage, "truncated": partial}
         if "anima_merger" in meta:
             R.h3(t("Как сделана (AnimaMerger)", "How it was made (AnimaMerger)"))
             R.pre(pretty_json(meta["anima_merger"]))
@@ -934,7 +949,7 @@ def cmd_meta(args):
         if meta.get("modelspec.description"):
             R.details(t("Описание", "Description"), f"<pre>{meta['modelspec.description'][:3000]}</pre>")
         other = sorted(k for k in meta if not k.startswith(("ss_", "modelspec.")) and k not in
-                       ("anima_merger", "sd_merge_recipe", "sd_merge_models", "recipe", "workflow", "prompt"))
+                       ("anima_lineage", "anima_merger", "sd_merge_recipe", "sd_merge_models", "recipe", "workflow", "prompt"))
         if other:
             R.note(t("Прочие поля: ", "Other fields: ") + ", ".join(other[:30]))
         R.data.setdefault("files", {})[p] = {k: (v[:4000] if isinstance(v, str) else v) for k, v in meta.items()

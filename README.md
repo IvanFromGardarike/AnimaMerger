@@ -113,6 +113,18 @@ In `svd_delta`, A receives M times a low-rank approximation of B−C capped at `
 python anima_merger.py merge --a A.safetensors --b B.safetensors --c C.safetensors --mode ties --density 0.2 --m 0.5 --out ties.safetensors
 ```
 
+## Model and LoRA lineage
+
+Open **Source lineage and training** in the metadata report. Direct inputs come first. The Via column identifies intermediate files for older inputs. Training details refer to the named source. Top-level fields can be inherited from A.
+
+Merger reads existing Anima Trainer `ss_*` fields including the declared base name and SHA-256, epoch, steps, rank and training settings when available. LoRA extraction writes the base filename to `ss_sd_model_name`. A reported base hash is not independently verified. Filenames alone cannot establish ancestry.
+
+The latest recipe stays in `anima_merger`. Merge, cross, bake, extract, lora-convert and lora-merge write a version 1 `anima_lineage` summary. Up to 64 rows are retained, prioritizing direct inputs. Legacy recipes offer partial history only. The summary uses filenames without directories. Original metadata and the current recipe can still include full paths.
+
+```bash
+python anima_merger.py meta --files result.safetensors
+```
+
 ## Resource estimates and Auto M reuse
 
 Click **Estimate RAM and disk** before merging, or append `--estimate` to a merge command with `--out` or `--grid`. This checks output paths and available space including all headers, without writing models or validating weight values. Use `--preflight` separately to check NaN/Inf. Older safetensors versions without get_dtype may need tensor access to identify dtypes.
