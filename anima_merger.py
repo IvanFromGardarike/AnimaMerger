@@ -503,8 +503,66 @@ def output_specs(model, keys, dtype):
             for key in keys}
 
 
-def recommend_merge(models, indexes, target_pct):
-    """Estimate Add coefficients from matched DiT blocks, excluding non-block tensors."""
+def tune_parameters(models, indexes, mode, rank_cap, seed):
+    """Estimate one global setting on up to twelve evenly spaced matched matrices."""
+    from statistics import median_high
+    if mode not in ("topk", "dare", *CONSENSUS, "svd_delta"):
+        return {}
+    a, b, c = models
+    ia, ib, ic = indexes
+    keys = [k for k in ia if k[0] == "b" and k in ib and k in ic
+            and len(a.shape(ia[k])) >= 2 and math.prod(a.shape(ia[k])) > 1
+            and a.shape(ia[k]) == b.shape(ib[k]) == c.shape(ic[k])]
+    if len(keys) > 12:
+        keys = [keys[round(i * (len(keys) - 1) / 11)] for i in range(12)]
+    estimates = []
+    for k in keys:
+        base = c.get(ic[k]).float()
+        vectors = [b.get(ib[k]).float() - base]
+        if mode in CONSENSUS:
+            vectors.append(a.get(ia[k]).float() - base)
+        for x in vectors:
+            scale = x.abs().max()
+            if not torch.isfinite(scale):
+                raise ValueError(f"NaN/Inf: {ia[k]}")
+            if not scale:
+                continue
+            x = x / scale
+            if mode == "svd_delta":
+                mat = x.reshape(x.shape[0], -1)
+                q = min(rank_cap + 8, min(mat.shape))
+                if q == min(mat.shape):
+                    values = torch.linalg.svdvals(mat)
+                else:
+                    with torch.random.fork_rng(devices=[]):
+                        torch.random.default_generator.manual_seed(seed)
+                        _, values, _ = torch.svd_lowrank(mat, q=q, niter=4)
+                cumulative = values.square().cumsum(0)
+                rank = int(torch.searchsorted(cumulative, .9 * x.square().sum())) + 1
+                estimates.append(min(rank, rank_cap, q))
+            elif mode in ("dare", "dare_ties"):
+                # Limit relative stddev of retained energy to 20% on this vector.
+                power = x.square()
+                concentration = float(power.square().sum()) / float(power.sum()) ** 2
+                estimates.append(max(.5, concentration / (concentration + .04)))
+            else:
+                energy = x.square().flatten().sort(descending=True).values.cumsum_(0)
+                keep = int(torch.searchsorted(energy, .9 * energy[-1])) + 1
+                estimates.append(keep / x.numel())
+    if not estimates:
+        return {}
+    value = median_high(estimates)
+    if mode == "svd_delta":
+        return {"svd_rank": value, "samples": len(estimates)}
+    return {"density": min(1., max(.02, math.ceil(value * 100) / 100)), "samples": len(estimates)}
+
+
+def recommend_merge(models, indexes, target_pct, mode="add", seed=0, rank_cap=64, proj=1.):
+    """Measure the unit step of the selected linear merge, excluding non-block tensors."""
+    if mode == "normdir":
+        raise SystemExit(t("Auto M недоступен для нелинейного normdir.", "Auto M does not support nonlinear normdir."))
+    settings = tune_parameters(models, indexes, mode, rank_cap, seed)
+    gen = torch.Generator().manual_seed(seed)
     from statistics import median
     a, b, c = models
     ia, ib, ic = indexes
@@ -521,8 +579,16 @@ def recommend_merge(models, indexes, target_pct):
             continue
         if nk[0] != "b":
             continue
-        an = float(a.get(key).float().norm())
-        dn = float((b.get(ib[nk]).float() - c.get(ic[nk]).float()).norm())
+        af = a.get(key).float()
+        cf = c.get(ic[nk]).float()
+        delta = b.get(ib[nk]).float() - cf
+        an = float(af.norm())
+        if not torch.isfinite(delta).all() or not math.isfinite(an):
+            raise ValueError(f"NaN/Inf: {key}")
+        if af.dim() >= 2 and af.numel() and mode != "add":
+            delta = apply_mode(af, delta, 1., mode, settings.get("density", 1.), gen,
+                               cf, proj, settings.get("svd_rank", rank_cap)) - af
+        dn = float(delta.norm())
         if not math.isfinite(an + dn):
             raise ValueError(f"NaN/Inf: {key}")
         sums[nk[1]][0] += an ** 2
@@ -540,7 +606,7 @@ def recommend_merge(models, indexes, target_pct):
         local = min(1., target / ratio) if ratio else 0.
         factors.append(f"{i}:{local / m:.9g}")
         rows.append([i, round(100 * ratio, 6), round(local, 8)])
-    return dict(m=m, block_m=",".join(factors), rows=rows, matched=matched,
+    return dict(mode=mode, seed=seed, **settings, m=m, block_m=",".join(factors), rows=rows, matched=matched,
                 missing=missing, mismatched=mismatched, target_pct=target_pct)
 
 
@@ -573,7 +639,8 @@ def cmd_merge(args):
 
     nA, nB, nC = norm(A), norm(B), norm(C)
     if getattr(args, "recommend", None) is not None:
-        result = recommend_merge((A, B, C), (nA, nB, nC), args.recommend)
+        result = recommend_merge((A, B, C), (nA, nB, nC), args.recommend,
+                                 args.mode, args.seed, args.svd_rank, args.proj)
         log("@@AUTO " + json.dumps(result, allow_nan=False))
         return
     by_key = {key: nk for nk, key in nA.items()}
@@ -622,7 +689,7 @@ def cmd_merge(args):
             counts[reason] += 1
             if len(examples) < 8:
                 examples.append(f"{reason}: {ka}")
-        if reason or (not preflight and not any(factors) and args.mode != "dare_ties"):
+        if reason or (not preflight and not any(factors) and args.mode not in ("dare_ties", "dare")):
             for _ in paths:
                 yield cast(ta, ta, args.save_dtype)
             return
@@ -649,6 +716,9 @@ def cmd_merge(args):
                 delta = svd_delta(delta, args.svd_rank, args.seed)
         for i, factor in enumerate(factors):
             if factor == 0:
+                # A zero local M must not shift later DARE masks relative to Auto M.
+                if args.mode == "dare" and ta.dim() >= 2 and delta.numel() >= 2:
+                    torch.rand(delta.shape, generator=generators[i])
                 yield cast(ta, ta, args.save_dtype)
                 continue
             if target is not None:
@@ -1158,7 +1228,7 @@ def main():
     p.add_argument("--preflight", action="store_true",
                    help=t("Проверить мердж без записи", "Check the merge without writing files"))
     p.add_argument("--recommend", type=float, metavar="PERCENT",
-                   help=t("Рассчитать M для Add без записи модели", "Estimate Add M without writing a model"))
+                   help=t("Подобрать параметры выбранного режима без записи модели", "Tune the selected mode without writing a model"))
     p.set_defaults(func=cmd_merge)
 
     p = sub.add_parser("map", help=t("построить карту блоков 2B <-> 2.9B", "build a 2B <-> 2.9B block map"))
