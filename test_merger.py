@@ -11,7 +11,7 @@ from safetensors.torch import load_file, save_file
 
 import anima_merger as merger
 import lora_tools as lt
-from amutil import check_outputs
+from amutil import check_outputs, read_header, read_lineage, lineage_metadata
 
 with patch.dict(sys.modules, {"gradio": SimpleNamespace(Error=ValueError)}):
     import app
@@ -164,6 +164,9 @@ class MergerTests(unittest.TestCase):
         with patch.object(sys, "argv", argv), patch.object(merger, "safe_print_setup"):
             merger.main()
         result = load_file(str(self.out))
+        _, meta = read_header(str(self.out))
+        self.assertEqual(meta["ss_sd_model_name"], base.name)
+        self.assertEqual([r["role"] for r in read_lineage(meta)[0]], ["tuned", "base"])
         self.assertEqual(result["diffusion_model.blocks.0.q.lora_down.weight"].shape, (1, 2))
 
     def test_late_stream_failure(self):
@@ -313,6 +316,40 @@ class MergerTests(unittest.TestCase):
         self.assertEqual(payload, 4096)
         self.assertEqual(merger.resource_estimate(specs, "add", 4), (ram, 4 * payload))
         self.assertGreater(merger.resource_estimate(specs, "ties", 1)[0], ram)
+
+    def test_lineage_trainer_to_second_merge_and_report(self):
+        import analysis
+        args = self.merge_inputs()
+        weights = load_file(args[4])
+        save_file(weights, args[4], metadata={"ss_sd_model_name": r"C:\private\base.safetensors",
+                  "ss_new_sd_model_hash": "a" * 64, "ss_epoch": "4", "ss_steps": "180",
+                  "ss_datasets": "private captions", "ss_network_dim": "32"})
+        first = str(self.root / "first.safetensors")
+        self.cli(args + ["--out", first, "--m", ".4"])
+        args[2], args[4] = first, args[6]
+        self.cli(args + ["--out", str(self.out)])
+        _, meta = read_header(str(self.out))
+        rows, partial = read_lineage(meta)
+        self.assertFalse(partial)
+        self.assertEqual(rows[0]["M"], "0.4")
+        source = next(r for r in rows if r.get("ss_epoch"))
+        self.assertEqual(source["ss_sd_model_name"], "base.safetensors")
+        self.assertEqual(source["via"], "first.safetensors")
+        self.assertNotIn("private", meta["anima_lineage"])
+        with patch.object(analysis.Report, "save", autospec=True) as saved:
+            self.cli(["meta", "--files", str(self.out)])
+        self.assertIn("a" * 64, str(saved.call_args.args[0].data["lineage"]))
+
+    def test_lineage_limits_and_old_recipes(self):
+        old = {"anima_merger": '{"mode":"merge","A":"/old/model.safetensors"}',
+               "anima_lineage": "broken"}
+        rows, partial = read_lineage({"anima_lineage": lineage_metadata([("B", "x", old)])})
+        self.assertEqual(rows[-1]["file"], "model.safetensors")
+        self.assertFalse(partial)
+        many = [("B", str(i), {}) for i in range(80)]
+        rows, partial = read_lineage({"anima_lineage": lineage_metadata(many)})
+        self.assertTrue(partial)
+        self.assertEqual(len(rows), 64)
 
     def test_grid_matches_individual_merges(self):
         common = self.merge_inputs() + ["--seed", "123", "--deep", "L01:*:{M}, L02:*:0.6"]
