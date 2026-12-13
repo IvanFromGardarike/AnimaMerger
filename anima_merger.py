@@ -18,6 +18,7 @@ Usage: python anima_merger.py <command> --help
 import argparse
 import math
 import tempfile
+import shutil
 from amutil import check_outputs
 import json
 import os
@@ -278,7 +279,7 @@ _ST_DTYPE = {
 }
 
 
-def save_with_progress(tensors, out_path, metadata=None):
+def save_with_progress(tensors, out_path, metadata=None, *, read_tensor=None):
     """Write .safetensors one tensor at a time with progress (safetensors' save_file builds
     the whole file in memory and stays silent). Publish only a complete, new file."""
     check_outputs([out_path])
@@ -298,6 +299,11 @@ def save_with_progress(tensors, out_path, metadata=None):
     hb += b" " * (-len(hb) % 8)
     total = off
     folder = os.path.dirname(os.path.abspath(out_path))
+    required = total + len(hb) + 8
+    free = shutil.disk_usage(folder).free
+    if free < required:
+        raise OSError(t(f"Недостаточно места. Нужно {required} байт, доступно {free}.",
+                        f"Insufficient disk space. Need {required} bytes, available {free}."))
     t0 = time.time()
     prog = Progress(max(1, total // (1 << 20)), t("Запись файла", "Writing file"))
     done_mb = 0
@@ -309,14 +315,21 @@ def save_with_progress(tensors, out_path, metadata=None):
             f.write(len(hb).to_bytes(8, "little"))
             f.write(hb)
             for n in names:
-                tt = tensors[n].detach().contiguous().reshape(-1)
+                value = tensors[n] if read_tensor is None else read_tensor(n)
+                spec = tensors[n]
+                if value.dtype != spec.dtype or value.shape != spec.shape:
+                    raise ValueError(f"Unexpected output shape or dtype: {n}")
+                tt = value.detach().contiguous().reshape(-1)
                 if tt.numel():
                     if tt.is_floating_point():
                         for chunk in tt.split(1 << 22):
                             if not torch.isfinite(chunk.float() if tt.element_size() == 1 else chunk).all():
                                 raise ValueError(f"NaN/Inf: {n} ({tt.dtype})")
                     f.write(memoryview(tt.view(torch.uint8).numpy()))
+                    if tt.is_floating_point():
+                        del chunk
                 done += tt.numel() * tt.element_size()
+                del value, tt
                 mb = done >> 20
                 if mb > done_mb:
                     prog.step(mb - done_mb)
@@ -339,13 +352,13 @@ def save_with_progress(tensors, out_path, metadata=None):
           f"  wrote {total / 2**30:.2f} GB in {el:.0f} s ({total / 2**20 / el:.0f} MB/s)"))
 
 
-def save(out_tensors, out_path, metadata, info):
+def save(out_tensors, out_path, metadata, info, *, read_tensor=None):
     md = dict(metadata or {})
     md["anima_merger"] = json.dumps(info, ensure_ascii=False)
     md = {str(k): str(v) for k, v in md.items()}
     log(t(f"\nСохраняю {out_path} ({len(out_tensors)} тензоров)...",
           f"\nSaving {out_path} ({len(out_tensors)} tensors)..."))
-    save_with_progress(out_tensors, out_path, md)
+    save_with_progress(out_tensors, out_path, md, read_tensor=read_tensor)
     log(t("Готово.", "Done."))
 
 
@@ -409,6 +422,54 @@ def apply_mode(a, d, m, mode, density=0.2, gen=None, c=None, proj=1.0):
 
 # ------------------------------------------------------------------ merge --
 
+def output_specs(model, keys, dtype):
+    """Shape and dtype only. No output weight storage is allocated."""
+    return {key: torch.empty(model.shape(key), device="meta",
+                             dtype=DTYPES[dtype] if dtype else model.get(key).dtype)
+            for key in keys}
+
+
+def recommend_merge(models, indexes, target_pct):
+    """Estimate Add coefficients from matched DiT blocks, excluding non-block tensors."""
+    from statistics import median
+    a, b, c = models
+    ia, ib, ic = indexes
+    sums = defaultdict(lambda: [0., 0.])
+    missing = mismatched = matched = 0
+    prog = Progress(len(ia), t("Анализ блоков", "Block analysis"))
+    for nk, key in ia.items():
+        prog.step()
+        if nk not in ib or nk not in ic:
+            missing += 1
+            continue
+        if not (a.shape(key) == b.shape(ib[nk]) == c.shape(ic[nk])):
+            mismatched += 1
+            continue
+        if nk[0] != "b":
+            continue
+        an = float(a.get(key).float().norm())
+        dn = float((b.get(ib[nk]).float() - c.get(ic[nk]).float()).norm())
+        if not math.isfinite(an + dn):
+            raise ValueError(f"NaN/Inf: {key}")
+        sums[nk[1]][0] += an ** 2
+        sums[nk[1]][1] += dn ** 2
+        matched += 1
+    ratios = {i: math.sqrt(d2 / a2) for i, (a2, d2) in sums.items() if a2 > 0 and d2 > 0}
+    if not ratios:
+        raise SystemExit(t("Нет ненулевых сопоставимых блоков.", "No matching nonzero blocks."))
+    target = target_pct / 100
+    m = min(1., target / median(ratios.values()))
+    rows = []
+    factors = []
+    for i in sorted(a.blocks):
+        ratio = ratios.get(i, 0.)
+        local = min(1., target / ratio) if ratio else 0.
+        factors.append(f"{i}:{local / m:.9g}")
+        rows.append([i, round(100 * ratio, 6), round(local, 8)])
+    return dict(m=m, block_m=",".join(factors), rows=rows, matched=matched,
+                missing=missing, mismatched=mismatched, target_pct=target_pct)
+
+
 def cmd_merge(args):
     A = Model(args.a, "A")
     B = Model(args.b, "B")
@@ -422,7 +483,6 @@ def cmd_merge(args):
     mult = Mults(args)
     warn_rule_overlap(mult.deep, A.blocks[0])
     stats = DeltaStats()
-    out = {}
     changed = skipped = 0
     gen = torch.Generator().manual_seed(args.seed)
     if args.mode != "add":
@@ -440,31 +500,48 @@ def cmd_merge(args):
         return d
 
     nA, nB, nC = norm(A), norm(B), norm(C)
-    prog = Progress(len(nA), t("Мердж", "Merge"))
-    for nk, ka in nA.items():
-        prog.step()
+    if getattr(args, "recommend", None) is not None:
+        result = recommend_merge((A, B, C), (nA, nB, nC), args.recommend)
+        log("@@AUTO " + json.dumps(result, allow_nan=False))
+        return
+    by_key = {key: nk for nk, key in nA.items()}
+
+    def merged_tensor(ka):
+        nonlocal changed, skipped
+        nk = by_key[ka]
         ta = A.get(ka)
         kb, kc = nB.get(nk), nC.get(nk)
         m = mult.for_block(nk[1], nk[2]) if nk[0] == "b" else mult.for_other(nk[1])
         if kb is None or kc is None or m == 0:
-            out[ka] = cast(ta, ta, args.save_dtype)
             if kb is None or kc is None:
                 skipped += 1
-            continue
+            return cast(ta, ta, args.save_dtype)
         tb, tc = B.get(kb), C.get(kc)
         if not (ta.shape == tb.shape == tc.shape):
             log(t("  форма не совпадает, пропуск: ", "  shape mismatch, skipped: ") +
                 f"{ka} {tuple(ta.shape)} {tuple(tb.shape)} {tuple(tc.shape)}")
-            out[ka] = cast(ta, ta, args.save_dtype)
             skipped += 1
-            continue
+            return cast(ta, ta, args.save_dtype)
         tbf, tcf = tb.float(), tc.float()
         if nk[0] == "b":
             stats.add(tbf, tcf)
         res = apply_mode(ta.float(), tbf - tcf, m, args.mode, args.density, gen, c=tcf, proj=args.proj) \
             if ta.dim() >= 2 else ta.float() + m * (tbf - tcf)
-        out[ka] = cast(res, ta, args.save_dtype)
         changed += 1
+        return cast(res, ta, args.save_dtype)
+
+    if args.dry_run:
+        prog = Progress(len(by_key), t("Мердж", "Merge"))
+        for key in by_key:
+            merged_tensor(key)
+            prog.step()
+    else:
+        info = {
+            "mode": "merge", "formula": "A + (B - C) * M", "delta_mode": args.mode, "density": args.density,
+            "proj": args.proj if args.mode == "ortho_delta" else None,
+            "A": args.a, "B": args.b, "C": args.c, "M": args.m,
+            "m_adaln": mult.m_adaln, "m_nonblock": mult.m_nonblock, "block_m": args.block_m, "deep": args.deep}
+        save(output_specs(A, by_key, args.save_dtype), args.out, A.metadata, info, read_tensor=merged_tensor)
 
     stats.report("B - C")
     log(t(f"Изменено тензоров: {changed}, оставлено как в A (нет пары/форма/M=0): {skipped}",
@@ -472,11 +549,6 @@ def cmd_merge(args):
     if args.dry_run:
         log(t("dry-run: файл не сохранён.", "dry-run: nothing saved."))
         return
-    save(out, args.out, A.metadata, {
-        "mode": "merge", "formula": "A + (B - C) * M", "delta_mode": args.mode, "density": args.density,
-        "proj": args.proj if args.mode == "ortho_delta" else None,
-        "A": args.a, "B": args.b, "C": args.c, "M": args.m,
-        "m_adaln": mult.m_adaln, "m_nonblock": mult.m_nonblock, "block_m": args.block_m, "deep": args.deep})
 
 
 # -------------------------------------------------------------- block map -----
@@ -942,6 +1014,8 @@ def main():
                           "ortho_delta: share of the part matching A to remove (1 = all, 0 = same as add)"))
     add_mult_args(p)
     add_common(p)
+    p.add_argument("--recommend", type=float, metavar="PERCENT",
+                   help=t("Рассчитать M для Add без записи модели", "Estimate Add M without writing a model"))
     p.set_defaults(func=cmd_merge)
 
     p = sub.add_parser("map", help=t("построить карту блоков 2B <-> 2.9B", "build a 2B <-> 2.9B block map"))
@@ -994,6 +1068,10 @@ def main():
     analysis.add_parsers(sub)
 
     args = ap.parse_args()
+    if getattr(args, "recommend", None) is not None:
+        if not 0 < args.recommend <= 100 or args.out:
+            ap.error("--recommend requires 0 < PERCENT <= 100 and no --out")
+        args.dry_run = True
     if args.cmd in ("merge", "cross", "bake", "extract", "lora-merge") and not args.dry_run and not args.out:
         ap.error(t("укажи --out (или --dry-run)", "give --out (or --dry-run)"))
     if not 0 < getattr(args, "density", 1) <= 1:
