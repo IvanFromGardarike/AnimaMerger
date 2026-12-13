@@ -73,6 +73,22 @@ python anima_merger.py genome --models models_folder --base anima_base.safetenso
 
 Set `ANIMA_LANG=en` or `ru` for the language of the CLI messages, `ANIMA_MERGER_PORT` to change the UI port.
 
+## LoRA conflicts and auto balance
+
+On **Bake LoRA**, choose a model, add adapters at their starting strengths and open **LoRA conflicts and auto balance**. Choose a weight change limit (default 2%) and click **Compare and calculate**. Analysis writes no model. **Apply strengths to list** only updates the table. Start baking separately.
+
+- Priorities follow nonempty rows. Leave blank for equal priorities. For example, `3,1` gives the first adapter three times the individual norm allowance of the second when both are active. Use numbers above 0 and up to 100.
+- Impact is the adapter delta norm after strength, deep rules and block mapping, divided by the base norm over the union of targeted tensors. Bias and DoRA are included. Combined estimates include the per-layer cap before dtype rounding and grid scaling.
+- Pairwise cosine uses shared tensors with nonzero changes before clipping. Negative values indicate opposing directions. A dash means no overlap. Strongest conflict shows the tensor with the most negative dot product. Check visual compatibility with generated samples.
+- The squared budget is allocated in proportion to squared priorities. Strengths can only decrease in magnitude and keep their original sign. If the combination still exceeds the limit, all suggestions scale down together. Reduced cancellation may increase the combined delta. Review the before and after estimates. The default 2% is a starting point.
+- Recalculate after editing inputs or changing files. Each pair requires comparisons on shared layers, so longer lists use more memory and time.
+
+```bash
+python anima_merger.py bake --model Base.safetensors --lora Character.safetensors:0.8 --lora Style.safetensors:0.6 --balance 2 --priorities 3,1
+```
+
+The command prints suggestions and an `@@BALANCE` JSON line. Each entry in `pairs` contains two one-based adapter indices, shared tensor count, opposing count, cosine and strongest conflict key.
+
 ## Preflight and M grids
 
 Enter comma-separated values such as `0.2,0.5,0.8` in the Merge tab. **Check without saving** checks output names, combined space per volume, key and shape compatibility, finite matched inputs and finite outputs after casting. The log shows the largest relative block deltas and counts block tensors where the dot product of A−C and B−C is negative. This statistic does not predict image quality. Missing or incompatible tensors keep A's weights.
