@@ -105,7 +105,7 @@ python anima_merger.py parent --target B.safetensors --cands models --suggest
 
 For `ties` and `dare_ties`, choose A and B sharing a base C. TIES retains the largest absolute entries of each task vector A−C and B−C according to `--density`. DARE-TIES independently drops entries at random and divides survivors by density. Low densities can amplify individual changes substantially.
 
-The sum elects the sign. Only entries matching it are averaged, with zero for ties. M=1 yields C plus this consensus, M=0 keeps A. Intermediate values interpolate linearly. Try M=0.25, 0.5 and 1. Auto M measures raw B−C and is uncalibrated for these modes.
+The sum elects the sign. Only entries matching it are averaged, with zero for ties. M=1 yields C plus this consensus, M=0 keeps A. Intermediate values interpolate linearly. Try M=0.25, 0.5 and 1.
 
 In `svd_delta`, A receives M times a low-rank approximation of B−C capped at `--svd-rank` (default 64). Large matrices use seeded randomized SVD. All grid outputs share one decomposition per matrix. Output size stays comparable at the same dtype. All three modes use plain A + M × (B−C) for scalars and vectors.
 
@@ -127,14 +127,23 @@ Remove `--preflight` to write the files. For a single result use `--m 0.5 --out 
 
 ## Auto M and adaptive rank
 
-Choose A, B and C, expand **Auto M**, set a target (try 1%) and click **Calculate M**. Preview writes no model. Inspect the skipped keys and table. Uncheck Per block to use a single M. Apply to Add clears deep and the adaLN override, sets non-block M to zero and fills the multipliers. Start the merge separately.
+Choose A, B and C, expand **Auto M**, set a target (try 1%) and click **Calculate M**. Preview writes no model. Inspect the skipped keys and table. Uncheck Per block to use a single M. Apply parameters clears deep and the adaLN override, sets non-block M to zero and fills the multipliers. Start the merge separately.
 
-For matching tensors in each block, compute the Frobenius norm ratio `r = ‖B−C‖ / ‖A‖`. Global M divides the target fraction by the median nonzero r. Local M divides it by that block's r. Both are capped at one. Zero base or delta norms give a local M of zero. This estimates weight changes. Check visual results on your own prompts.
+Select the mode first. Auto M supports all modes except nonlinear `normdir` and uses the selected seed. Density and rank use the upper median of estimates from up to 12 sampled block matrices, skipping zero deltas.
+
+- Top-K and TIES target 90% of squared delta energy.
+- SVD Delta targets the same energy within the selected rank cap. This may leave the target out of reach.
+- DARE and DARE-TIES estimate a keep probability of at least 50%, targeting a relative standard deviation of at most 20% for retained energy on individual samples.
+- Both consensus modes sample both task vectors. For CLI merges copy the settings from `@@AUTO`, keeping mode and seed unchanged. For local scaling supply `--block-m` and `--m-nonblock 0`.
+
+Auto M then processes all matching blocks. SVD analysis can cost about as much as a merge. DARE now advances its random stream even for zero multipliers, so older recipes with disabled blocks may produce different results.
+
+For matching tensors in each block, compute the Frobenius norm ratio `r = ‖merge(M=1)−A‖ / ‖A‖`. Global M divides the target fraction by the median nonzero r. Local M divides it by that block's r. Both are capped at one. Zero base or delta norms give a local M of zero. This estimates weight changes. Check visual results on your own prompts.
 
 When extracting a LoRA, leave energy at 0 for fixed ranks or choose e.g. 95% to treat rank and adaLN rank as ceilings. Each layer uses the smallest available rank estimated to retain the requested fraction of squared delta energy before clipping and casting. The log counts layers below target. Your loader must support per-layer ranks.
 
 ```bash
-python anima_merger.py merge --a A.safetensors --b B.safetensors --c C.safetensors --recommend 1
+python anima_merger.py merge --a A.safetensors --b B.safetensors --c C.safetensors --mode svd_delta --svd-rank 64 --recommend 1
 python anima_merger.py extract --tuned B.safetensors --base C.safetensors --energy 0.95 --rank 128 --out style.safetensors
 ```
 
