@@ -74,6 +74,15 @@ for tensor in engine.merge(a, b, c, [0.25, 0.5, 1.0]):
     print(tensor.norm().item())
 ```
 
+## Queue and history
+
+Start operations with the usual Gradio buttons. One worker runs jobs sequentially. A multi-step recipe is one job. Under **Queue and history**, enter an ID, select an action and click **Apply**. The table refreshes every three seconds.
+
+- Waiting jobs have priorities 1, 0 and −1. Lower IDs run first within each priority. Running work is never preempted.
+- Cancel by ID for a pending or active job. **Stop** targets only the active job. Completed outputs of earlier steps remain on disk.
+- After restart, check the paths and resume each `held` job explicitly. Previously running work becomes `interrupted` and is never automatically repeated. Restored recipes keep intermediate files. Recalculate interactive recommendations after restart.
+- Local `task_queue.json` stores commands, paths, the last 100 completed records and error details. Keep it private. Run one app instance per directory. Standalone CLI processes do not use this queue.
+
 ## Command line
 
 Every UI action is a command: `python anima_merger.py <command> --help`

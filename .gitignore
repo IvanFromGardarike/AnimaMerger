@@ -9,3 +9,5 @@ maps/
 *.safetensors
 *.part
 profiles/
+/task_queue.json
+/task_queue.json.tmp
