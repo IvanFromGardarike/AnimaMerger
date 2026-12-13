@@ -243,6 +243,7 @@ def _run_jobs(jobs, after):
                     log = log[-3000:]
                 yield "\n".join(log), pg, report
             proc.wait()
+            proc.stdout.close()
             _current["proc"] = None
             if _current["stop"]:
                 log.append("\n■ " + t("Остановлено пользователем.", "Stopped by the user."))
@@ -266,6 +267,8 @@ def _run_jobs(jobs, after):
         if p is not None and p.poll() is None:
             p.kill()
             p.wait()
+        if p is not None and p.stdout is not None:
+            p.stdout.close()
         _current["proc"] = None
 
 
