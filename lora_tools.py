@@ -7,6 +7,7 @@ from amutil import check_outputs
 import os
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 from safetensors import safe_open
@@ -221,7 +222,35 @@ def source_depth(names, metadata, source="auto"):
     return depth
 
 
+class BakeEntry(NamedTuple):
+    file: object
+    group: dict
+    module: str
+    factor: float
+    bias: bool
+    adapter: int
+
+
+def adapter_part(x, entry):
+    src, group, module, _, bias, _ = entry
+    try:
+        if bias:
+            part = src.get_tensor(group["diff_b"]).float()
+        else:
+            part, _ = lora_delta(src, group, tuple(x.shape), base=x)
+        if part is None or part.shape != x.shape:
+            raise ValueError(f"Expected shape {tuple(x.shape)}")
+        return part
+    except Exception as exc:
+        raise SystemExit(f"{module}: {exc}") from exc
+
+
 def cmd_bake(args):
+    balance = getattr(args, "balance", None)
+    if balance is not None:
+        from lora_balance import analyze, parse_priorities
+        priorities = parse_priorities(args.priorities, len(args.lora))
+    adapters = []
     M = Model(args.model, "model")
     M.describe()
     idx = TargetIndex(M)
@@ -238,12 +267,13 @@ def cmd_bake(args):
         return rule_value(deep, int(m.group(1)), m.group(2), gen_factor)
 
     plan = {}  # destination -> lazy references, never full-model FP32 deltas
-    for spec in args.lora:
+    for index, spec in enumerate(args.lora):
         path, _, strength = spec.rpartition(":")
         try:
             strength = float(strength)
         except ValueError:
             path, strength = spec, 1.0
+        adapters.append((path, strength))
         f, groups, unknown, md = group_lora(path)
         if not math.isfinite(strength):
             raise SystemExit("Non-finite LoRA strength")
@@ -291,12 +321,12 @@ def cmd_bake(args):
                 fac = strength * coef * rule_factor(k)
                 if fac == 0:
                     continue
-                plan.setdefault(k, []).append((f, g, name, fac, False))
+                plan.setdefault(k, []).append(BakeEntry(f, g, name, fac, False, index))
                 ok += 1
                 if "diff_b" in g:
                     bk = k.removesuffix(".weight") + ".bias"
                     if bk in M.keys:
-                        plan.setdefault(bk, []).append((f, g, name, fac, True))
+                        plan.setdefault(bk, []).append(BakeEntry(f, g, name, fac, True, index))
         log(t(f"  легло на модель: {ok}   типы: {kinds or '-'}", f"  applied to the model: {ok}   types: {kinds or '-'}"))
         if te:
             log(t(f"  слоёв текстового энкодера: {te} — пропущены (в чекпоинте Anima его нет, LoRA на TE подключай отдельно)",
@@ -313,6 +343,15 @@ def cmd_bake(args):
     if not plan:
         raise SystemExit(t("Нечего вшивать.", "Nothing to bake."))
 
+    if balance is not None:
+        result = analyze(M, plan, adapters, balance, priorities, args.cap, adapter_part)
+        log(t("Суммарное изменение до / после: ", "Combined change before / after: ")
+            + f"{result['before_pct']:.4f}% → {result['after_pct']:.4f}%")
+        for number, filename, hits, old, contribution, new in result["rows"]:
+            log(f"#{number} {filename} · {hits} tensors · {contribution:g}% · {old:g} → {new:g}")
+        log("@@BALANCE " + json.dumps(result, ensure_ascii=False, allow_nan=False))
+        return
+
     capped = 0
     rels = []
     def baked_tensor(k):
@@ -321,16 +360,9 @@ def cmd_bake(args):
         if k in plan:
             w = x.float()
             d = None
-            for src, group, module, factor, bias in plan[k]:
-                try:
-                    if bias:
-                        part = src.get_tensor(group["diff_b"]).float()
-                    else:
-                        part, _ = lora_delta(src, group, tuple(x.shape), base=x)
-                    if part is None or part.shape != x.shape:
-                        raise ValueError(f"Expected shape {tuple(x.shape)}")
-                except Exception as exc:
-                    raise SystemExit(f"{module} -> {k}: {exc}") from exc
+            for entry in plan[k]:
+                part = adapter_part(x, entry)
+                factor = entry.factor
                 d = part * factor if d is None else d.add_(part, alpha=factor)
             rel = float(d.norm() / (w.norm() + 1e-12))
             if args.cap and rel > args.cap:
@@ -838,6 +870,9 @@ def add_parsers(sub):
                           "2B LoRA on a 2.9B model: share for inserted blocks (0 = leave alone)"))
     p.add_argument("--save-dtype", choices=list(DTYPES), default=None)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--balance", type=float, metavar="PERCENT",
+                   help=t("Сравнить LoRA и предложить силы без записи", "Compare adapters and suggest strengths without writing"))
+    p.add_argument("--priorities", default="", help=t("Приоритеты LoRA через запятую", "Comma-separated priorities"))
     p.add_argument("--source-blocks", choices=["auto", "28", "40"], default="auto",
                    help=t("Исходная архитектура LoRA", "Source LoRA architecture"))
     p.set_defaults(func=cmd_bake)
