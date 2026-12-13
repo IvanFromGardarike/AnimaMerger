@@ -620,6 +620,80 @@ def models_list(sel):
     return [x for x in (sel or []) if x]
 
 
+def parent_request(target, selected, folder, exact):
+    need((target, "B"))
+    pool = models_list(selected) or [folder]
+    if not pool[0]:
+        raise gr.Error(t("Выбери папку или кандидатов.", "Select a folder or candidates."))
+
+    def resolve(path):
+        path = Path(path).expanduser()
+        return (ROOT / path).resolve()
+
+    target = resolve(target)
+    pool = [resolve(p) for p in pool]
+    files = {target}
+    for path in pool:
+        if path.is_dir():
+            files.update(path.rglob("*.safetensors"))
+        else:
+            files.add(path)
+    stamps = []
+    for path in sorted(files, key=str):
+        try:
+            st = path.stat()
+        except OSError as exc:
+            raise gr.Error(str(exc)) from exc
+        stamps.append([str(path), st.st_size, st.st_mtime_ns])
+    args = ["parent", "--suggest", "--target", str(target), "--cands", *map(str, pool)]
+    if exact:
+        args.append("--exact")
+    return [args, stamps]
+
+
+def preview_parent(target, selected, folder, exact):
+    request = parent_request(target, selected, folder, exact)
+    result = {}
+
+    def collect(ok, lines):
+        if ok:
+            for line in lines:
+                if line.startswith("@@PARENT "):
+                    result.update(json.loads(line.split(" ", 1)[1]))
+                    result["request"] = request
+
+    for output, progress, _ in run_jobs([request[0]], collect):
+        clean = "\n".join(line for line in output.splitlines() if not line.startswith("@@PARENT "))
+        if not result:
+            yield None, "", [], gr.update(choices=[], value=None), clean, progress
+            continue
+        reasons = {
+            "single": t("Один кандидат. Сравнить отрыв нельзя.", "Only one candidate. No runner-up."),
+            "distant": t("Ближайшая модель отстоит более чем на 20%. Проверь список.",
+                         "Nearest model is over 20% away. Check the candidate list."),
+            "tie": t("Кандидаты почти равны.", "Near tie."),
+            "close": t("Небольшой отрыв.", "Small lead."),
+            "clear": t("Явный лидер по расстоянию.", "Clear distance lead."),
+        }
+        summary = reasons[result["reason"]]
+        if result["gap"] is not None:
+            summary += t(" Отрыв: ", " Gap: ") + f"{result['gap']:.3f}×."
+        if not result["suggested"]:
+            summary += t(" Выбери C вручную.", " Select C manually.")
+        rows = [[i, r["path"], f"{r['distance_pct']:.6g}", f"{r['unchanged']}/{r['tensors']}"]
+                for i, r in enumerate(result["ranking"], 1)]
+        choices = [(f"{i}. {path}", path) for i, path, _, _ in rows]
+        yield result, summary, rows, gr.update(choices=choices, value=result["suggested"]), clean, progress
+
+
+def apply_parent(result, choice, target, selected, folder, exact):
+    if not result or result["request"] != parent_request(target, selected, folder, exact):
+        raise gr.Error(t("Обнови поиск для текущих файлов.", "Repeat the search for the current files."))
+    if not any(row["path"] == choice for row in result["ranking"]):
+        raise gr.Error(t("Сначала выбери кандидата.", "Select a candidate first."))
+    return choice
+
+
 def do_parent(target, cands, base, device, exact=False):
     need((target, t("цель", "target")))
     cands = models_list(cands)
@@ -995,6 +1069,23 @@ def build():
                     mA = model_dd(t("A — к чему добавляем", "A — add to"), t("для rebase: новая база", "rebase: the new base"))
                     mB = model_dd(t("B — откуда берём дельту", "B — take the delta from"), t("файнтюн", "fine-tune"))
                     mC = model_dd(t("C — база, от которой обучалась B", "C — the base B was trained from"))
+                with gr.Accordion(t("Подобрать базу C для модели B", "Find a base C for model B"), open=False):
+                    parent_state = gr.State(None)
+                    gr.Markdown(t("Ближайшая модель может быть потомком или соседним чекпоинтом. Отрыв — отношение расстояний второго и первого кандидатов.",
+                                  "The nearest model may be a descendant or sibling checkpoint. Gap is the second distance divided by the first."))
+                    parent_pool = models_multi(t("Кандидаты для C", "Candidates for C"),
+                                               t("Пусто — вся папка моделей с подпапками.",
+                                                 "Leave empty to search the entire models folder recursively."))
+                    with gr.Row():
+                        parent_exact = gr.Checkbox(value=False, label=t("Точно, без профилей", "Exact, bypass profiles"))
+                        parent_go = gr.Button(t("Сравнить с B", "Compare with B"))
+                    parent_summary = gr.Textbox(label=t("Результат поиска", "Search result"), interactive=False)
+                    parent_table = gr.Dataframe(headers=t(["№", "Файл", "Расстояние, %", "Совпало тензоров"],
+                                                           ["#", "File", "Distance, %", "Matching tensors"]),
+                                                datatype=["number", "str", "str", "str"], interactive=False)
+                    with gr.Row():
+                        parent_pick = gr.Dropdown(choices=[], interactive=True, label=t("Кандидат", "Candidate"), scale=4)
+                        parent_apply = gr.Button(t("Подставить в C", "Use for C"), scale=1)
                 with gr.Row():
                     m_ms = gr.Textbox(label=t("M (можно несколько: 0.3, 0.5, 0.7)", "M (several allowed: 0.3, 0.5, 0.7)"),
                                       value="1.0")
@@ -1436,6 +1527,10 @@ def build():
 
         LP = [log, prog]
         LR = [log, prog, rep_html, rep_file]
+        parent_inputs = [mB, parent_pool, models_dir, parent_exact]
+        parent_go.click(preview_parent, parent_inputs,
+                        [parent_state, parent_summary, parent_table, parent_pick, log, prog])
+        parent_apply.click(apply_parent, [parent_state, parent_pick, *parent_inputs], mC)
         auto_inputs = [mA, mB, mC, auto_target]
         auto_go.click(preview_m, auto_inputs, [auto_state, auto_summary, auto_table, log, prog])
         auto_apply.click(apply_recommendation, [auto_state, *auto_inputs, auto_blocks],
