@@ -2,6 +2,8 @@
 """Baking LoRA/LyCORIS into an Anima model, extracting a LoRA from two models,
 and converting LoRA files between 2B (28 blocks) and 2.9B (40 blocks)."""
 import json
+import math
+from amutil import check_outputs
 import os
 import re
 from pathlib import Path
@@ -117,7 +119,15 @@ def lora_delta(f, g, shape=None, device="cpu", base=None):
     DoRA needs the model weight (base); without it the delta is approximate (kind "dora~")."""
     T = lambda r: f.get_tensor(g[r]).to(device).float()
     alpha = float(f.get_tensor(g["alpha"]).float()) if "alpha" in g else None
-    rs = (lambda d: d.reshape(shape)) if shape is not None else (lambda d: d)
+    def rs(d):
+        if shape is None or tuple(d.shape) == tuple(shape):
+            return d
+        # A flattened kernel may be restored only with its output axis intact.
+        if len(shape) > 2 and d.ndim == 2 and tuple(d.shape) == (shape[0], math.prod(shape[1:])):
+            return d.reshape(shape)
+        if len(shape) == 2 and tuple(d.shape[:2]) == tuple(shape) and all(x == 1 for x in d.shape[2:]):
+            return d.reshape(shape)
+        raise ValueError(f"Incompatible adapter: {tuple(d.shape)} -> {tuple(shape)}")
 
     if "up" in g and "down" in g:
         up, down = T("up"), T("down")
@@ -130,7 +140,7 @@ def lora_delta(f, g, shape=None, device="cpu", base=None):
         if "dora" in g:
             if base is None:
                 return rs(d), "dora~"
-            return rs(dora_apply(base.to(device), d, T("dora"))), "dora"
+            return dora_apply(base.to(device), rs(d), T("dora")), "dora"
         return rs(d), "lora"
 
     if "h1a" in g:
@@ -187,6 +197,30 @@ def lora_block_count(names):
     return nb
 
 
+def source_depth(names, metadata, source="auto"):
+    ids = {int(m[1]) for name in names if "llm_adapter" not in name
+           and (m := BLOCK_IN_NAME.search(name))}
+    if not ids:
+        return 0
+    declared = metadata.get("anima_blocks")
+    if source != "auto":
+        depth = int(source)
+    elif declared in ("28", "40"):
+        depth = int(declared)
+    elif max(ids) >= 28:
+        depth = 40
+    elif ids == set(range(28)):
+        log(t("Авто: блоки 0–27 приняты за 2B. Для частичной LoRA 2.9B укажи --source-blocks 40.",
+              "Auto: treating blocks 0–27 as 2B. For a partial 2.9B adapter set --source-blocks 40."))
+        depth = 28
+    else:
+        raise SystemExit(t("Неполная LoRA: укажи исходную архитектуру (--source-blocks 28 или 40).",
+                           "Partial adapter: specify --source-blocks 28 or 40."))
+    if max(ids) >= depth:
+        raise SystemExit(f"Block {max(ids)} outside {depth}-block architecture")
+    return depth
+
+
 def cmd_bake(args):
     M = Model(args.model, "model")
     M.describe()
@@ -211,7 +245,9 @@ def cmd_bake(args):
         except ValueError:
             path, strength = spec, 1.0
         f, groups, unknown, md = group_lora(path)
-        lblocks = lora_block_count(groups)
+        if not math.isfinite(strength):
+            raise SystemExit("Non-finite LoRA strength")
+        lblocks = source_depth(groups, md, args.source_blocks)
         log(t(f"\n[LoRA] {path}  сила {strength:g}  модулей: {len(groups)}  блоков в LoRA: ~{lblocks}",
               f"\n[LoRA] {path}  strength {strength:g}  modules: {len(groups)}  blocks in LoRA: ~{lblocks}"))
         if lblocks and lblocks != M.num_blocks and (lblocks, M.num_blocks) in ((28, 40), (40, 28)):
@@ -249,10 +285,8 @@ def cmd_bake(args):
                 shape = M.shape(k)
                 try:
                     d, kind = lora_delta(f, g, shape, base=(M.get(k) if "dora" in g else None))
-                except Exception as e:
-                    bad += 1
-                    log(t(f"  пропуск {name}: {e}", f"  skipped {name}: {e}"))
-                    break
+                except Exception as exc:
+                    raise SystemExit(f"{name} -> {k}: {exc}") from exc
                 if d is None:
                     bad += 1
                     break
@@ -263,12 +297,13 @@ def cmd_bake(args):
                 d = d * fac
                 deltas[k] = d if k not in deltas else deltas[k] + d
                 ok += 1
-            if "diff_b" in g:
-                kb = idx.resolve(name)
-                if kb and kb[:-7] + ".bias" in M.keys:
-                    bk = kb[:-7] + ".bias"
-                    db = f.get_tensor(g["diff_b"]).float() * strength
-                    deltas[bk] = db if bk not in deltas else deltas[bk] + db
+                if "diff_b" in g:
+                    bk = k.removesuffix(".weight") + ".bias"
+                    if bk in M.keys:
+                        db = f.get_tensor(g["diff_b"]).float() * fac
+                        if tuple(db.shape) != M.shape(bk):
+                            raise SystemExit(f"Bias shape mismatch: {bk}")
+                        deltas[bk] = db if bk not in deltas else deltas[bk] + db
         log(t(f"  легло на модель: {ok}   типы: {kinds or '-'}", f"  applied to the model: {ok}   types: {kinds or '-'}"))
         if te:
             log(t(f"  слоёв текстового энкодера: {te} — пропущены (в чекпоинте Anima его нет, LoRA на TE подключай отдельно)",
@@ -408,6 +443,7 @@ def cmd_extract(args):
         return
     md = {"anima_merger": json.dumps({"mode": "extract", "tuned": args.tuned, "base": args.base,
                                       "rank": args.rank, "deep": args.deep}, ensure_ascii=False),
+          "anima_blocks": str(T.num_blocks),
           "ss_network_dim": str(args.rank), "ss_network_alpha": str(args.rank)}
     log(t(f"\nСохраняю {args.out}...", f"\nSaving {args.out}..."))
     save_with_progress(out, args.out, md)
@@ -416,7 +452,7 @@ def cmd_extract(args):
 
 # ------------------------------------------------------------ LoRA convert --
 
-def convert_one(path, out_path, to_blocks, m_inserted):
+def convert_one(path, out_path, to_blocks, m_inserted, source="auto"):
     f = safe_open(path, framework="pt", device="cpu")
     keys = list(f.keys())
     md = dict(f.metadata() or {})
@@ -429,7 +465,7 @@ def convert_one(path, out_path, to_blocks, m_inserted):
                 break
         else:
             other.append(k)
-    nb = lora_block_count(modules)
+    nb = source_depth(modules, md, source)
     if nb not in (28, 40):
         log(t(f"  {Path(path).name}: в LoRA {nb or 'нет'} блоков — это не Anima 2B/2.9B, пропуск.",
               f"  {Path(path).name}: the LoRA has {nb or 'no'} blocks — not Anima 2B/2.9B, skipped."))
@@ -438,6 +474,9 @@ def convert_one(path, out_path, to_blocks, m_inserted):
     if target == nb:
         log(t(f"  {Path(path).name}: уже для {nb} блоков, пропуск.", f"  {Path(path).name}: already for {nb} blocks, skipped."))
         return False
+    if nb == 28 and m_inserted not in (0, 1) and any("dora" in parts for parts in modules.values()):
+        raise SystemExit(t("DoRA: выбери 0 или 1 для вставленных блоков либо вшей адаптер в модель.",
+                           "DoRA: choose 0 or 1 for inserted blocks or bake into the base model."))
     out = {}
     moved = copied = dropped = 0
     for name, parts in modules.items():
@@ -461,9 +500,10 @@ def convert_one(path, out_path, to_blocks, m_inserted):
             scaled = False
             for role, (k, suf) in parts.items():
                 x = f.get_tensor(k)
-                if coef != 1.0 and not scaled and role in SCALE_ROLE:
+                if coef != 1.0 and (role == "diff_b" or (not scaled and role in SCALE_ROLE)):
                     x = (x.float() * coef).to(x.dtype)
-                    scaled = True
+                    if role != "diff_b":
+                        scaled = True
                 out[nn + suf] = x
             if coef == 1.0:
                 moved += 1
@@ -471,6 +511,7 @@ def convert_one(path, out_path, to_blocks, m_inserted):
                 copied += 1
     for k in other:
         out[k] = f.get_tensor(k)
+    md["anima_blocks"] = str(target)
     md["anima_merger"] = json.dumps({"mode": "lora-convert", "source": str(path), "from_blocks": nb,
                                      "to_blocks": target, "m_inserted": m_inserted}, ensure_ascii=False)
     log(t(f"  {Path(path).name}: {nb} → {target} блоков. Перенесено модулей: {moved}",
@@ -502,6 +543,7 @@ def cmd_lora_convert(args):
     if args.out and len(files) > 1:
         raise SystemExit(t("--out только для одного файла; для нескольких используй --out-dir.",
                            "--out is for a single file; use --out-dir for several."))
+    plan = []
     done = 0
     for i, p in enumerate(files, 1):
         log(f"\n[{i}/{len(files)}] {p}")
@@ -517,13 +559,14 @@ def cmd_lora_convert(args):
             folder.mkdir(parents=True, exist_ok=True)
             suffix = args.suffix
             if not suffix:
-                nb = lora_block_count(safe_open(p, framework="pt", device="cpu").keys())
+                with safe_open(p, framework="pt", device="cpu") as src:
+                    nb = source_depth(src.keys(), src.metadata() or {}, args.source_blocks)
                 suffix = "_2.9B" if (to_blocks or (40 if nb == 28 else 28)) == 40 else "_2B"
             op = str(folder / (Path(p).stem + suffix + ".safetensors"))
-        if os.path.abspath(op) == os.path.abspath(p):
-            raise SystemExit(t("Выходной файл совпадает с исходным — выбери другое имя.",
-                               "The output file equals the input — choose another name."))
-        if convert_one(p, op, to_blocks, args.m_inserted):
+        plan.append((p, op))
+    check_outputs(op for _, op in plan)
+    for p, op in plan:
+        if convert_one(p, op, to_blocks, args.m_inserted, args.source_blocks):
             done += 1
     log(t(f"\nГотово: сконвертировано {done} из {len(files)}.", f"\nDone: converted {done} of {len(files)}."))
 
@@ -585,7 +628,9 @@ def cmd_lora_merge(args):
             path, st = spec, 1.0
         f, groups, unknown, md = group_lora(path)
         groups = {n: g for n, g in groups.items() if not any(n.lower().startswith(p) for p in TE_PREFIXES)}
-        nb = lora_block_count(groups)
+        if not math.isfinite(st):
+            raise SystemExit("Non-finite LoRA strength")
+        nb = source_depth(groups, md, args.source_blocks)
         kinds = {("lora" if ("up" in g and "down" in g and "mid" not in g) else "other") for g in groups.values()}
         if any("dora" in g for g in groups.values()):
             raise SystemExit(t(f"{Path(path).name} — это DoRA: её правка зависит от весов модели, смешать её с другими "
@@ -728,6 +773,8 @@ def cmd_lora_merge(args):
                                       "merge_mode": mode, "rank": args.rank if mode == "svd" else total_rank},
                                      ensure_ascii=False),
           "ss_network_dim": str(total_rank), "ss_network_alpha": str(total_rank)}
+    if nbs:
+        md["anima_blocks"] = str(next(iter(nbs)))
     for k in ("ss_network_module", "ss_base_model_version", "modelspec.architecture"):
         if k in srcs[0]["meta"]:
             md[k] = srcs[0]["meta"][k]
@@ -762,6 +809,8 @@ def add_parsers(sub):
                           "2B LoRA on a 2.9B model: share for inserted blocks (0 = leave alone)"))
     p.add_argument("--save-dtype", choices=list(DTYPES), default=None)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--source-blocks", choices=["auto", "28", "40"], default="auto",
+                   help=t("Исходная архитектура LoRA", "Source LoRA architecture"))
     p.set_defaults(func=cmd_bake)
 
     p = sub.add_parser("extract", help=t("извлечь LoRA как разницу двух моделей (SVD)",
@@ -798,6 +847,8 @@ def add_parsers(sub):
                                                      "output folder (default: next to the source)"))
     p.add_argument("--suffix", default="", help=t("суффикс имени (по умолчанию _2.9B / _2B)",
                                                   "name suffix (default _2.9B / _2B)"))
+    p.add_argument("--source-blocks", choices=["auto", "28", "40"], default="auto",
+                   help=t("Исходная архитектура LoRA", "Source LoRA architecture"))
     p.set_defaults(func=cmd_lora_convert)
 
     p = sub.add_parser("lora-merge", help=t("смешать несколько LoRA в одну", "mix several LoRAs into one"))
@@ -813,4 +864,6 @@ def add_parsers(sub):
     p.add_argument("--device", default="auto")
     p.add_argument("--save-dtype", choices=list(DTYPES), default="bf16")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--source-blocks", choices=["auto", "28", "40"], default="auto",
+                   help=t("Исходная архитектура LoRA", "Source LoRA architecture"))
     p.set_defaults(func=cmd_lora_merge)
