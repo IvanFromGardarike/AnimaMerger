@@ -450,7 +450,7 @@ def lora_specs(rows):
             s = float(r[1]) if len(r) > 1 and str(r[1]).strip() != "" else 1.0
         except ValueError:
             raise gr.Error(t(f"Сила LoRA должна быть числом: {r[1]}", f"LoRA strength must be a number: {r[1]}"))
-        specs.append(f"{path}:{s:g}")
+        specs.append(f"{path}:{s}")
     return specs
 
 
@@ -464,6 +464,75 @@ def add_lora_row(rows, lora, strength):
     return data or [["", 1.0]]
 
 
+def bake_args(model, specs, source, deep, cap, m_ins):
+    args = ["bake", "--model", model, "--source-blocks", source]
+    for spec in specs:
+        args += ["--lora", spec]
+    if deep and deep.strip():
+        args += ["--deep", " ".join(deep.split())]
+    if cap:
+        args += ["--cap", str(cap)]
+    if m_ins:
+        args += ["--m-inserted", str(m_ins)]
+    return args
+
+
+def balance_request(model, rows, deep, cap, m_ins, source, target, priorities):
+    need((model, t("модель", "model")))
+    specs = lora_specs(rows)
+    if not specs:
+        raise gr.Error(t("Добавь LoRA.", "Add an adapter."))
+    args = bake_args(model, specs, source, deep, cap, m_ins) + ["--balance", str(target)]
+    if priorities and priorities.strip():
+        args += ["--priorities", priorities.strip()]
+    paths = [model] + [s.rsplit(":", 1)[0] for s in specs]
+    stamps = []
+    for path in paths:
+        p = Path(path)
+        if not p.is_absolute():
+            p = ROOT / p
+        try:
+            st = p.stat()
+        except OSError as exc:
+            raise gr.Error(str(exc)) from exc
+        stamps.append([str(p), st.st_size, st.st_mtime_ns])
+    return args, stamps
+
+
+def preview_balance(*inputs):
+    job, stamps = balance_request(*inputs)
+    result = {}
+
+    def collect(ok, lines):
+        if ok:
+            for line in lines:
+                if line.startswith("@@BALANCE "):
+                    result.update(json.loads(line.split(" ", 1)[1]))
+                    result["signature"] = [job, stamps]
+
+    for output, progress, _ in run_jobs([job], collect):
+        clean = "\n".join(line for line in output.splitlines() if not line.startswith("@@BALANCE "))
+        if not result:
+            yield None, "", [], [], clean, progress
+            continue
+        summary = t("Изменение весов: {before_pct:.3f}% → {after_pct:.3f}%. Ограничено тензоров: {clipped_before} → {clipped_after}.",
+                    "Weight change: {before_pct:.3f}% → {after_pct:.3f}%. Clipped tensors: {clipped_before} → {clipped_after}.")
+        pairs = [[*row[:4], "—" if row[4] is None else str(row[4]), row[5]] for row in result["pairs"]]
+        if any(row[2] == 0 for row in result["rows"]):
+            summary += t(" Есть LoRA без активных тензоров. Проверь лог.", " Some adapters have no active tensors. Check the log.")
+        if result["after_pct"] > result["before_pct"] + 1e-6:
+            summary += t(" Внимание: взаимная компенсация уменьшилась, итоговая дельта выросла.",
+                         " Warning: weaker cancellation increased the combined change.")
+        yield result, summary.format(**result), result["rows"], pairs, clean, progress
+
+
+def apply_balance(result, *inputs):
+    if not result or result["signature"] != list(balance_request(*inputs)):
+        raise gr.Error(t("Повтори анализ для текущих настроек.", "Analyze the current inputs first."))
+    specs = lora_specs(inputs[1])
+    return [[spec.rsplit(":", 1)[0], strength] for spec, strength in zip(specs, result["strengths"])]
+
+
 def do_bake(model, rows, deep, cap, m_ins, name, dtype, dry, grid, source="auto"):
     need((model, t("модель", "model")))
     specs = lora_specs(rows)
@@ -473,16 +542,7 @@ def do_bake(model, rows, deep, cap, m_ins, name, dtype, dry, grid, source="auto"
     jobs = []
     for g in mults:
         sp = specs if g is None else [f"{s.rsplit(':', 1)[0]}:{float(s.rsplit(':', 1)[1]) * g:g}" for s in specs]
-        args = ["bake", "--model", model]
-        args += ["--source-blocks", source]
-        for s in sp:
-            args += ["--lora", s]
-        if deep and deep.strip():
-            args += ["--deep", " ".join(deep.split())]
-        if cap:
-            args += ["--cap", str(cap)]
-        if m_ins:
-            args += ["--m-inserted", str(m_ins)]
+        args = bake_args(model, sp, source, deep, cap, m_ins)
         if dry:
             args.append("--dry-run")
         else:
@@ -1009,6 +1069,26 @@ def build():
                                     info=t("Число в начале — общий множитель (1). Удобно, чтобы LoRA персонажа не тащила чужой стиль. ",
                                            "A number first is the global multiplier (1). Handy to keep a character LoRA from dragging in its style. ")
                                     + DEEP_INFO)
+                with gr.Accordion(t("Конфликты LoRA и автобаланс", "LoRA conflicts and auto balance"), open=False):
+                    bal_state = gr.State(None)
+                    gr.Markdown(t("Оценка для текущего списка до сетки силы и округления. Знак сохраняется, сила может только уменьшиться по модулю.",
+                                  "Estimates use the current list before grid scaling and casting. Signs stay fixed and strengths can only decrease in magnitude."))
+                    with gr.Row():
+                        bal_target = gr.Slider(0.1, 25, value=2, step=0.1,
+                                               label=t("Предел изменения весов, %", "Weight change limit, %"))
+                        bal_priority = gr.Textbox(label=t("Приоритеты по порядку строк", "Priorities in row order"),
+                                                  placeholder="2, 1, 1", info=t("Пусто = поровну", "Blank = equal"))
+                    bal_go = gr.Button(t("Сравнить и рассчитать", "Compare and calculate"))
+                    bal_summary = gr.Textbox(label=t("Прогноз", "Estimate"), interactive=False)
+                    bal_rows = gr.Dataframe(headers=t(["№", "LoRA", "Тензоры", "Сила", "Вклад, %", "Предложение"],
+                                                       ["#", "LoRA", "Tensors", "Strength", "Impact, %", "Suggested"]),
+                                            datatype=["number", "str"] + ["number"] * 4, interactive=False)
+                    gr.Markdown(t("Косинус по общим тензорам до ограничителя. −1 — противоположные изменения, +1 — совпадающие, прочерк — нет пересечения.",
+                                  "Cosine on shared tensors before clipping. −1 means opposite, +1 aligned, a dash means no overlap."))
+                    bal_pairs = gr.Dataframe(headers=t(["№ A", "№ B", "Общих", "Противоположных", "Косинус", "Наибольший конфликт"],
+                                                        ["# A", "# B", "Shared", "Opposing", "Cosine", "Strongest conflict"]),
+                                             datatype=["number"] * 4 + ["str", "str"], interactive=False)
+                    bal_apply = gr.Button(t("Перенести силы в список", "Apply strengths to list"))
                 with gr.Row():
                     b_grid = gr.Textbox(label=t("Сетка общей силы (необязательно)", "Global strength grid (optional)"),
                                         placeholder="0.6, 0.8, 1.0",
@@ -1365,6 +1445,9 @@ def build():
         m_go.click(do_merge, merge_inputs, LP)
         m_check.click(preflight_merge, merge_inputs, LP)
         b_add.click(add_lora_row, [b_rows, b_pick, b_str], b_rows)
+        bal_inputs = [bM, b_rows, b_deep, b_cap, b_mins, b_source, bal_target, bal_priority]
+        bal_go.click(preview_balance, bal_inputs, [bal_state, bal_summary, bal_rows, bal_pairs, log, prog])
+        bal_apply.click(apply_balance, [bal_state, *bal_inputs], b_rows)
         b_go.click(do_bake, [bM, b_rows, b_deep, b_cap, b_mins, b_name, b_dtype, b_dry, b_grid, b_source], LP)
         x_go.click(do_extract, [xT, xB, x_rank, x_ra, x_deep, x_nonb, x_clamp, x_dev, x_name, x_dtype, x_dry, x_energy], LP
                    ).then(lambda d: gr.update(choices=scan_files(d)), lora_dir, b_pick)
