@@ -400,12 +400,54 @@ def cast(x, like, save_dtype):
 
 # ----------------------------------------------------------- delta modes --
 
-MODES = ["add", "topk", "dare", "ortho", "ortho_delta", "normdir"]
+MODES = ["add", "ties", "dare_ties", "svd_delta", "topk", "dare", "ortho", "ortho_delta", "normdir"]
 
 
-def apply_mode(a, d, m, mode, density=0.2, gen=None, c=None, proj=1.0):
+CONSENSUS = ("ties", "dare_ties")
+
+
+def consensus_delta(left, right, mode, density, gen):
+    """Prune each task vector independently, elect by signed sum, average agreeing votes."""
+    def prune(x):
+        if density == 1:
+            return x
+        if mode == "dare_ties":
+            return x * (torch.rand(x.shape, generator=gen) < density) / density
+        k = max(1, int(x.numel() * density))
+        flat = x.flatten()
+        idx = flat.abs().topk(k, sorted=False).indices
+        return torch.zeros_like(flat).scatter_(0, idx, flat[idx]).view_as(x)
+
+    x, y = prune(left), prune(right)
+    vote = (x + y).sign()
+    agree_x, agree_y = x.sign() == vote, y.sign() == vote
+    return (x * agree_x + y * agree_y) / (1 + (agree_x & agree_y).float())
+
+
+def svd_delta(d, rank, seed):
+    matrix = d.reshape(d.shape[0], -1)
+    limit = min(matrix.shape)
+    if rank >= limit:
+        return d
+    if limit <= rank + 8:
+        u, s, vh = torch.linalg.svd(matrix, full_matrices=False)
+    else:
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed)
+            u, s, v = torch.svd_lowrank(matrix, q=rank + 8, niter=4)
+        vh = v.T
+    return ((u[:, :rank] * s[:rank]) @ vh[:rank]).reshape_as(d)
+
+
+def apply_mode(a, d, m, mode, density=0.2, gen=None, c=None, proj=1.0, svd_rank=64):
     """a — weights of A (float), d — delta B-C (float), m — multiplier. Returns new weights.
-    c — weights of C (float), needed only for ortho_delta; proj — share of the parallel part to remove."""
+    c — weights of C (float), needed for ortho_delta and consensus modes; proj — share of the parallel part to remove."""
+    if mode == "svd_delta":
+        if d.dim() < 2 or not d.numel():
+            return a + m * d
+        return a + m * svd_delta(d, svd_rank, gen.initial_seed() if gen is not None else 0)
+    if mode in CONSENSUS:
+        return torch.lerp(a, c + consensus_delta(a - c, d, mode, density, gen), m)
     if mode == "add" or d.numel() < 2:
         return a + m * d
     if mode == "topk":
@@ -516,7 +558,7 @@ def cmd_merge(args):
     variants = getattr(args, "grid", None) or [(args.m, args.out)]
     stats = DeltaStats()
     if args.mode != "add":
-        log(t("Режим: ", "Mode: ") + args.mode + (f", density={args.density}" if args.mode in ("topk", "dare") else "")
+        log(t("Режим: ", "Mode: ") + args.mode + (f", density={args.density}" if args.mode in ("topk", "dare", *CONSENSUS) else "")
             + (f", proj={args.proj}" if args.mode == "ortho_delta" else ""))
 
     # Match keys relative to the prefix, so different prefixes don't get in the way.
@@ -550,7 +592,11 @@ def cmd_merge(args):
             "proj": args.proj if args.mode == "ortho_delta" else None,
             "A": args.a, "B": args.b, "C": args.c, "M": m,
             "m_adaln": mult.m_adaln, "m_nonblock": mult.m_nonblock, "block_m": args.block_m, "deep": deep}
-        if args.mode == "dare":
+        if args.mode in CONSENSUS:
+            info["formula"] = "lerp(A, C + consensus(A-C, B-C), M)"
+        if args.mode == "svd_delta":
+            info.update(formula="A + M * SVD(B-C)", svd_rank=args.svd_rank)
+        if args.mode in ("dare", "dare_ties", "svd_delta"):
             info["seed"] = args.seed
         metadata.append({**(A.metadata or {}), "anima_merger": json.dumps(info, ensure_ascii=False)})
 
@@ -558,6 +604,8 @@ def cmd_merge(args):
     counts = Counter()
     examples = []
     relative = defaultdict(lambda: [0., 0.])
+
+    shared_gen = torch.Generator().manual_seed(args.seed)
 
     def produce(ka):
         nk = by_key[ka]
@@ -574,7 +622,7 @@ def cmd_merge(args):
             counts[reason] += 1
             if len(examples) < 8:
                 examples.append(f"{reason}: {ka}")
-        if reason or (not preflight and not any(factors)):
+        if reason or (not preflight and not any(factors) and args.mode != "dare_ties"):
             for _ in paths:
                 yield cast(ta, ta, args.save_dtype)
             return
@@ -592,12 +640,24 @@ def cmd_merge(args):
                 relative[nk[1]][1] += float(delta.norm()) ** 2
                 counts["conflict"] += int(float(((af - cf) * delta).sum()) < 0)
                 counts["blocks"] += 1
+        # Reuse the same random masks or decomposition across all grid entries.
+        target = None
+        if ta.dim() >= 2 and delta.numel():
+            if args.mode in CONSENSUS:
+                target = cf + consensus_delta(af - cf, delta, args.mode, args.density, shared_gen)
+            elif args.mode == "svd_delta":
+                delta = svd_delta(delta, args.svd_rank, args.seed)
         for i, factor in enumerate(factors):
             if factor == 0:
                 yield cast(ta, ta, args.save_dtype)
                 continue
-            result = apply_mode(af, delta, factor, args.mode, args.density, generators[i],
-                                c=cf, proj=args.proj) if ta.dim() >= 2 else af + factor * delta
+            if target is not None:
+                result = torch.lerp(af, target, factor)
+            elif ta.dim() < 2 or args.mode == "svd_delta" or not delta.numel():
+                result = af + factor * delta
+            else:
+                result = apply_mode(af, delta, factor, args.mode, args.density, generators[i],
+                                    c=cf, proj=args.proj)
             changed[i] += 1
             yield cast(result, ta, args.save_dtype)
             del result
@@ -1083,9 +1143,10 @@ def main():
                           "ortho = without the part parallel to A's weights (keeps A's scale); "
                           "ortho_delta = without the part parallel to A's own change from C (no double dose); "
                           "normdir = no 'fading'"))
-    p.add_argument("--density", type=float, default=0.2, help=t("topk/dare: доля дельты, которую оставить",
-                                                                "topk/dare: share of the delta to keep"))
-    p.add_argument("--seed", type=int, default=0, help=t("dare: сид", "dare: seed"))
+    p.add_argument("--svd-rank", type=int, default=64, help="svd_delta rank cap")
+    p.add_argument("--density", type=float, default=0.2, help=t("topk/dare/ties/dare_ties: доля дельты, которую оставить",
+                                                                "topk/dare/ties/dare_ties: share of the delta to keep"))
+    p.add_argument("--seed", type=int, default=0, help=t("DARE / DARE-TIES / SVD: сид", "DARE / DARE-TIES / SVD: seed"))
     p.add_argument("--proj", type=float, default=1.0,
                    help=t("ortho_delta: какую долю совпадающей с A части убрать (1 = всю, 0 = как add)",
                           "ortho_delta: share of the part matching A to remove (1 = all, 0 = same as add)"))
@@ -1177,6 +1238,8 @@ def main():
         ap.error("--priorities requires --balance")
     if args.cmd in ("merge", "cross", "bake", "extract", "lora-merge") and not args.dry_run and not args.out and not grid:
         ap.error(t("укажи --out (или --dry-run)", "give --out (or --dry-run)"))
+    if getattr(args, "svd_rank", 1) < 1:
+        ap.error("svd-rank >= 1")
     if not 0 < getattr(args, "density", 1) <= 1:
         ap.error("0 < density <= 1")
     if any(isinstance(v, float) and not math.isfinite(v) for v in vars(args).values()):
