@@ -193,6 +193,103 @@ class MergerTests(unittest.TestCase):
         weights = load_file(str(self.out))
         torch.testing.assert_close(weights[key], (torch.eye(2) + 0.75).half())
 
+    def merge_inputs(self):
+        names = [str(self.root / f"{name}.safetensors") for name in "abc"]
+        generator = torch.Generator().manual_seed(7)
+        for path in names:
+            save_file({f"blocks.{i}.q.weight": torch.randn(4, 4, generator=generator)
+                       for i in range(3)}, path)
+        return ["merge", "--a", names[0], "--b", names[1], "--c", names[2]]
+
+    def cli(self, args):
+        with patch.object(sys, "argv", ["merger", *args]), patch.object(merger, "safe_print_setup"):
+            merger.main()
+
+    def test_grid_matches_individual_merges(self):
+        common = self.merge_inputs() + ["--seed", "123", "--deep", "L01:*:{M}, L02:*:0.6"]
+        for mode in merger.MODES:
+            with self.subTest(mode=mode):
+                args = common + ["--mode", mode]
+                grid = []
+                paths = []
+                for i, m in enumerate(["0", "0.3", "-0.5"]):
+                    single = self.root / f"{mode}-{i}-single"
+                    batch = self.root / f"{mode}-{i}-grid"
+                    self.cli([*args, "--m", m, "--out", str(single)])
+                    grid += ["--grid", m, str(batch)]
+                    paths.append((single, batch))
+                self.cli(args + grid)
+                for single, batch in paths:
+                    self.assertEqual(single.read_bytes(), batch.read_bytes())
+
+    def test_grid_existing_destination(self):
+        args = self.merge_inputs()
+        existing = self.root / "previous"
+        existing.write_bytes(b"first")
+        with self.assertRaises(SystemExit):
+            self.cli(args + ["--grid", "0.5", str(self.out), "--grid", "0.6", str(existing)])
+        self.assertEqual(existing.read_bytes(), b"first")
+        self.assertFalse(self.out.exists())
+
+    def test_grid_reads_donor_once(self):
+        args = self.merge_inputs()
+        reads = []
+        original = merger.Model.get
+
+        def get(model, name):
+            reads.append((model.label, name))
+            return original(model, name)
+
+        with patch.object(merger.Model, "get", get):
+            self.cli(args + ["--grid", ".2", str(self.out), "--grid", ".8", str(self.root / "other")])
+        for label in ("B", "C"):
+            self.assertEqual(sum(name == label for name, _ in reads), 3)
+
+    def test_preflight_has_no_output(self):
+        args = self.merge_inputs()
+        save_file({"blocks.0.q.weight": torch.ones(3, 3),
+                   "blocks.2.q.weight": torch.ones(4, 4)}, args[4])
+        with patch.object(merger, "log") as messages:
+            self.cli(args + ["--preflight", "--out", str(self.out)])
+        self.assertIn("1 / 1", str(messages.call_args_list))
+        self.assertFalse(self.out.exists())
+        self.assertFalse(list(self.root.glob("*.part")))
+
+    def test_grid_disk_budget(self):
+        args = self.merge_inputs()
+        one = self.root / "one"
+        two = self.root / "two"
+        with patch.object(merger, "check_capacity", wraps=merger.check_capacity) as capacity:
+            self.cli(args + ["--out", str(one), "--preflight"])
+        required = capacity.call_args.args[1][0]
+        with patch.object(merger.shutil, "disk_usage", return_value=SimpleNamespace(free=required)):
+            self.cli(args + ["--out", str(one), "--preflight"])
+            with self.assertRaises(OSError):
+                self.cli(args + ["--grid", ".2", str(one), "--grid", ".8", str(two)])
+        self.assertFalse(one.exists())
+        self.assertFalse(two.exists())
+
+    def test_grid_overflow_rolls_back(self):
+        args = self.merge_inputs() + ["--save-dtype", "fp16", "--grid", ".1", str(self.out),
+                                      "--grid", "1e10", str(self.root / "bad")]
+        for extra in [["--preflight"], []]:
+            with self.assertRaisesRegex(ValueError, "NaN/Inf"):
+                self.cli(args + extra)
+            self.assertFalse(self.out.exists())
+            self.assertFalse((self.root / "bad").exists())
+            self.assertFalse(list(self.root.glob("*.part")))
+
+    def test_ui_grid_single_job(self):
+        inputs = ["a", "b", "c", "0.3,0.6", None, None, "", "test", "same", False,
+                  "", "", "L01:*:{M}", "add", 0.2, 0]
+        with patch.object(app, "plain", side_effect=lambda jobs: jobs):
+            jobs = list(app.do_merge(*inputs))
+            checks = list(app.preflight_merge(*inputs))
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].count("--grid"), 2)
+        self.assertIn("L01:*:{M}", jobs[0])
+        self.assertIn("--preflight", checks[0])
+
     def test_grid(self):
         with patch.object(app, "plain", side_effect=lambda jobs: jobs):
             jobs = list(app.do_bake("base", [["style", 1]], "", 0, 0, "x"*180, None, False, "0.5,1"))
