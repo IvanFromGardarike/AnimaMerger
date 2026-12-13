@@ -73,6 +73,21 @@ python anima_merger.py genome --models models_folder --base anima_base.safetenso
 
 Set `ANIMA_LANG=en` or `ru` for the language of the CLI messages, `ANIMA_MERGER_PORT` to change the UI port.
 
+## Auto M and adaptive rank
+
+Choose A, B and C, expand **Auto M**, set a target (try 1%) and click **Calculate M**. Preview writes no model. Inspect the skipped keys and table. Uncheck Per block to use a single M. Apply to Add clears deep and the adaLN override, sets non-block M to zero and fills the multipliers. Start the merge separately.
+
+For matching tensors in each block, compute the Frobenius norm ratio `r = ‖B−C‖ / ‖A‖`. Global M divides the target fraction by the median nonzero r. Local M divides it by that block's r. Both are capped at one. Zero base or delta norms give a local M of zero. This estimates weight changes. Check visual results on your own prompts.
+
+When extracting a LoRA, leave energy at 0 for fixed ranks or choose e.g. 95% to treat rank and adaLN rank as ceilings. Each layer uses the smallest available rank estimated to retain the requested fraction of squared delta energy before clipping and casting. The log counts layers below target. Your loader must support per-layer ranks.
+
+```bash
+python anima_merger.py merge --a A.safetensors --b B.safetensors --c C.safetensors --recommend 1
+python anima_merger.py extract --tuned B.safetensors --base C.safetensors --energy 0.95 --rank 128 --out style.safetensors
+```
+
+Both `merge` and `bake` compute and write one output tensor at a time. Available disk space is checked before writing.
+
 ## Partial adapters and output files
 
 Use `--source-blocks 28` or `--source-blocks 40` with `bake`, `lora-convert` or `lora-merge`. The Source LoRA architecture selector applies to the whole list. In a bake recipe use `source_blocks=40`.
