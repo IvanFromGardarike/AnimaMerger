@@ -3,7 +3,7 @@
 and converting LoRA files between 2B (28 blocks) and 2.9B (40 blocks)."""
 import json
 import math
-from amutil import check_outputs
+from amutil import check_outputs, lineage_metadata
 import os
 import re
 from pathlib import Path
@@ -251,6 +251,7 @@ def cmd_bake(args):
         from lora_balance import analyze, parse_priorities
         priorities = parse_priorities(args.priorities, len(args.lora))
     adapters = []
+    lineage_inputs = []
     M = Model(args.model, "model")
     M.describe()
     idx = TargetIndex(M)
@@ -275,6 +276,7 @@ def cmd_bake(args):
             path, strength = spec, 1.0
         adapters.append((path, strength))
         f, groups, unknown, md = group_lora(path)
+        lineage_inputs.append((f"LoRA {index + 1}", path, md))
         if not math.isfinite(strength):
             raise SystemExit("Non-finite LoRA strength")
         lblocks = source_depth(groups, md, args.source_blocks)
@@ -381,7 +383,8 @@ def cmd_bake(args):
     else:
         info = {"mode": "bake", "model": args.model, "loras": args.lora, "deep": args.deep,
                 "cap": args.cap, "m_inserted": args.m_inserted, "source_blocks": args.source_blocks}
-        save(output_specs(M, M.keys, args.save_dtype), args.out, M.metadata, info, read_tensor=baked_tensor)
+        save(output_specs(M, M.keys, args.save_dtype), args.out, M.metadata, info, read_tensor=baked_tensor,
+             sources=[("model", args.model, M.metadata), *lineage_inputs])
     rels.sort()
     log(t(f"\nИзменено тензоров: {len(rels)}. Относительное изменение весов: "
           f"медиана {rels[len(rels) // 2]:.4f}, максимум {rels[-1]:.4f}",
@@ -502,7 +505,9 @@ def cmd_extract(args):
     if args.dry_run:
         log(t("dry-run: файл не сохранён.", "dry-run: nothing saved."))
         return
-    md = {"anima_merger": json.dumps({"mode": "extract", "tuned": args.tuned, "base": args.base,
+    md = {"anima_lineage": lineage_metadata([("tuned", args.tuned, T.metadata), ("base", args.base, B.metadata)]),
+          "ss_sd_model_name": Path(args.base).name,
+          "anima_merger": json.dumps({"mode": "extract", "tuned": args.tuned, "base": args.base,
                                       "rank": args.rank, "energy": energy, "deep": args.deep}, ensure_ascii=False),
           "anima_blocks": str(T.num_blocks),
           "ss_network_dim": str(max(ranks)), "ss_network_alpha": str(max(ranks))}
@@ -573,6 +578,7 @@ def convert_one(path, out_path, to_blocks, m_inserted, source="auto"):
     for k in other:
         out[k] = f.get_tensor(k)
     md["anima_blocks"] = str(target)
+    md["anima_lineage"] = lineage_metadata([("source", path, md)])
     md["anima_merger"] = json.dumps({"mode": "lora-convert", "source": str(path), "from_blocks": nb,
                                      "to_blocks": target, "m_inserted": m_inserted}, ensure_ascii=False)
     log(t(f"  {Path(path).name}: {nb} → {target} блоков. Перенесено модулей: {moved}",
@@ -830,7 +836,9 @@ def cmd_lora_merge(args):
     if args.dry_run:
         log(t("dry-run: файл не сохранён.", "dry-run: nothing saved."))
         return
-    md = {"anima_merger": json.dumps({"mode": "lora-merge", "loras": args.lora, "deep": args.deep,
+    md = {"anima_lineage": lineage_metadata([(f"LoRA {i}", src["path"], src["meta"])
+                                           for i, src in enumerate(srcs, 1)]),
+          "anima_merger": json.dumps({"mode": "lora-merge", "loras": args.lora, "deep": args.deep,
                                       "merge_mode": mode, "rank": args.rank if mode == "svd" else total_rank},
                                      ensure_ascii=False),
           "ss_network_dim": str(total_rank), "ss_network_alpha": str(total_rank)}
