@@ -83,6 +83,7 @@ def save_settings(models_dir, lora_dir, out_dir):
 
 _queue = None
 _queue_lock = threading.Lock()
+_closing = threading.Event()
 
 
 # ------------------------------------------------------------- utilities ----
@@ -217,7 +218,10 @@ def run_jobs(jobs, after=None):
     except FileExistsError as exc:
         raise gr.Error(str(exc)) from exc
     queue = scheduler()
-    ticket = queue.submit(jobs, after)
+    with queue.cv:
+        if _closing.is_set():
+            raise gr.Error(t("Приложение завершает работу.", "Application is closing."))
+        ticket = queue.submit(jobs, after)
     for state, latest in queue.follow(ticket):
         if state == "cancelled":
             yield (latest[0] if latest else "") + "\n" + t("Отменено", "Cancelled"), "", None
@@ -1026,6 +1030,32 @@ def check_recipe(text):
 
 # ----------------------------------------------------------------- UI -----
 
+THEME_JS = """(toggle) => {
+    const power = document.getElementById("power-btn");
+    if (power) power.title = power.innerText;
+    const button = document.getElementById("theme-toggle");
+    if (button) button.title = button.innerText;
+    const key = "anima-merger-theme";
+    const url = new URL(location.href);
+    let theme = url.searchParams.get("__theme");
+    if (!theme) {
+        try { theme = localStorage.getItem(key); } catch {}
+    }
+    const dark = document.body.classList.contains("dark");
+    if (toggle) {
+        theme = dark ? "light" : "dark";
+        try { localStorage.setItem(key, theme); } catch {}
+        if (url.searchParams.has("__theme")) {
+            url.searchParams.set("__theme", theme);
+            history.replaceState(history.state, "", url);
+        }
+    }
+    if (theme === "light" || theme === "dark") {
+        document.body.classList.toggle("dark", theme === "dark");
+    }
+}"""
+
+
 CSS = """body,body.dark,.gradio-container,.dark .gradio-container{
  --paper:#f5f2e9;--card:#fffef9;--ink:#191a1c;--soft:#52545b;--field:#fff;
  --line:#191a1c;--accent:#ffda46;--pop:#bba3ff;--lift:#17181b;
@@ -1050,11 +1080,6 @@ body.dark,.dark .gradio-container,.gradio-container.dark{
 .brand small{font:700 13px Consolas,monospace;letter-spacing:0;border:1.5px solid var(--line);padding:3px 6px;transform:rotate(-4deg)}
 .brand .euler{display:block;width:66px;height:60px;flex:none;filter:drop-shadow(1px 2px 0 #111)}
 @media(max-width:700px){#mast .brand{gap:7px;font-size:23px}#mast .euler{width:50px;height:46px}}
-#lang{max-width:120px;min-width:110px}
-#lang label{border:1.5px solid var(--line);padding:8px 10px!important;font-weight:800}
-#lang label:has(input:checked){background:var(--pop)!important;color:#161519!important}
-#lang input{position:absolute;opacity:0}
-#lang label:focus-within{outline:2px solid var(--pop)}
 .gradio-container button:is(.primary,.secondary,.stop),#mast button,#runmerge{
  font-size:15px!important;font-weight:750!important;min-height:40px;border:2px solid var(--line)!important;
  border-radius:5px!important;box-shadow:3px 3px 0 var(--lift)!important;transition:transform .1s}
@@ -1091,7 +1116,7 @@ html:has(body.dark),body.dark gradio-app,gradio-app:has(.dark){background:#18191
 .gradio-container [data-testid=block-info]{background:none!important;color:var(--ink)!important;font-size:15px!important;font-weight:650!important;padding:0!important}
 .gradio-container .html-container.padding{padding:0!important}
 #mast>.block:first-child,#mergeform .row:has(#equation)>.block:first-child{flex:1 1 200px!important;width:auto!important}
-#mast button{white-space:nowrap;min-width:205px!important}
+#mast #refresh-files{white-space:nowrap;min-width:205px!important}
 #workspace [role=tab]{color:var(--ink)!important;padding:9px 13px!important;font-weight:700!important;font-size:15px}
 #workspace [role=tab][aria-selected=true]{background:var(--accent)!important;color:#161519!important;border:2px solid #111!important;border-radius:4px;box-shadow:2px 2px var(--lift)}
 .gradio-container .label-wrap{padding:6px 10px!important}
@@ -1117,8 +1142,7 @@ html:has(body.dark),body.dark gradio-app,gradio-app:has(.dark){background:#18191
 @media(max-width:700px){
 .gradio-container:has(#workspace){padding:8px 0 20px!important}
 .gradio-container .main,.gradio-container .wrap:has(>.contain){padding:12px!important}
-#mast{gap:9px!important}#mast button{min-width:160px!important;padding:8px!important;font-size:14px!important}
-#mast #lang{min-width:105px!important}
+#mast{gap:9px!important}#mast #refresh-files{min-width:160px!important;padding:8px!important;font-size:14px!important}
 #workspace [role=tab]{padding:7px!important;font-size:14px!important}
 #loghead{flex-wrap:wrap!important}#loghead>.block:nth-child(2){order:3;flex:1 1 100%!important}
 #loghead .logtitle{font-size:14px}
@@ -1128,14 +1152,36 @@ html:has(body.dark),body.dark gradio-app,gradio-app:has(.dark){background:#18191
 @media screen and (max-width:700px){
 
 .contain:has(#mast){width:calc(100vw - 32px)!important;max-width:none!important;margin-left:calc(50% - 50vw + 16px)!important}
-#mast #lang{min-width:116px!important;width:116px!important}
-#mast #lang label{padding:7px!important}
 #mast{align-items:center!important}
-#mast button{flex:1 1 145px!important; min-width:155px!important}
+#mast #refresh-files{flex:1 1 145px!important; min-width:155px!important}
 #workspace .label-wrap>span{text-align:left}
 #loghead{flex-wrap:wrap!important}
 #loghead>.block:nth-child(2){order:3;flex:1 1 100%!important}
 }
+#mast #theme-toggle{flex:0 0 44px!important;width:44px!important;min-width:44px!important;height:42px;padding:0!important;font-size:0!important;background:var(--card) url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%23191a1c%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M20.9%2014.1A9.1%209.1%200%200%201%209.9%203.1a9.2%209.2%200%201%200%2011%2011Z%22%20fill%3D%22%23bba3ff%22%2F%3E%3C%2Fsvg%3E") center/24px 24px no-repeat!important}
+.dark #mast #theme-toggle{background-image:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%23ffda46%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Ccircle%20cx%3D%2212%22%20cy%3D%2212%22%20r%3D%224.3%22%20fill%3D%22%23ffda46%22%2F%3E%3Cpath%20d%3D%22M12%201v3m0%2016v3M1%2012h3m16%200h3M4%204l2.2%202.2M18%2018l2%202M4%2020l2-2M18%206l2-2%22%2F%3E%3C%2Fsvg%3E")!important}
+#mast #lang{min-width:102px!important;width:102px!important;flex:0 0 102px!important;padding:0!important;background:none!important;overflow:visible!important}
+#mast #lang .wrap:has(.wrap-inner){background:var(--card);border:2px solid var(--line)!important;box-shadow:3px 3px var(--lift)!important;border-radius:5px;height:42px;display:block;padding:0!important}
+#mast #lang .wrap-inner{height:100%;padding:0!important}
+#mast #lang .secondary-wrap{height:100%;padding:0 9px!important;display:flex;align-items:center;gap:0}
+#mast #lang .icon-wrap{flex:none!important;width:15px!important;display:flex!important}
+#mast #lang .icon-wrap svg{width:15px!important;height:15px!important}
+#mast #lang .reference{position:absolute;left:-2px;bottom:-9px;width:100%}
+#mast #lang li .inner-item{display:none!important}
+#mast #lang li{justify-content:flex-start!important;gap:14px!important}
+#mast #lang .wrap-inner:focus-within{outline-offset:2px}
+#mast #lang input{font-size:16px!important;font-weight:750!important;padding:0 0 0 7px!important;min-width:0!important;color:var(--ink)!important}
+#mast #lang .secondary-wrap:before,#mast #lang li:before{content:'';display:inline-block;flex:none;width:23px;height:15px;outline:1px solid #101010;border-radius:1px;background:linear-gradient(#fff 33.33%,#1641ae 33.33% 66.66%,#df2d32 66.66%)}
+#mast #lang.en .secondary-wrap:before,#mast #lang li:nth-child(2):before{background:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22none%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20fill%3D%22%23163784%22%2F%3E%3Cpath%20d%3D%22M0%204l24%2016M0%2020L24%204%22%20stroke%3D%22white%22%20stroke-width%3D%224%22%2F%3E%3Cpath%20d%3D%22M0%204l24%2016M0%2020L24%204%22%20stroke%3D%22%23cf1835%22%20stroke-width%3D%221.4%22%2F%3E%3Cpath%20d%3D%22M0%2012h24M12%200v24%22%20stroke%3D%22white%22%20stroke-width%3D%227%22%2F%3E%3Cpath%20d%3D%22M0%2012h24M12%200v24%22%20stroke%3D%22%23cf1835%22%20stroke-width%3D%224%22%2F%3E%3C%2Fsvg%3E") center/24px 24px}
+#mast #lang li{display:flex;gap:8px;align-items:center;font-size:16px;padding:10px 8px;cursor:pointer}
+#mast #lang li svg{display:none}
+#mast #lang ul{min-width:102px;box-shadow:3px 3px var(--lift);border:2px solid var(--line);border-radius:5px;background:var(--card)}
+#mast #lang li:hover,#mast #lang li.selected{background:#ffda46;color:#161519}
+#mast #lang:focus-within .wrap-inner,#mast #theme-toggle:focus-visible{outline:2px solid var(--pop)}
+@media(max-width:700px){#mast{gap:8px!important}#mast #refresh-files{min-width:130px!important;font-size:13px!important;flex:1 1 130px!important}}
+#mast #power-btn{flex:0 0 44px!important;width:44px!important;min-width:44px!important;height:42px;padding:0!important;font-size:0!important;border-color:#161519!important;background:#ff9486 url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%2318181a%22%20stroke-width%3D%222.5%22%20stroke-linecap%3D%22round%22%3E%3Cpath%20d%3D%22M12%202v10M6.5%205.5a9%209%200%201%200%2011%200%22%2F%3E%3C%2Fsvg%3E") center/23px 23px no-repeat!important}
+#exit-box,#exit-status{background:var(--card);border:2px solid #ff9486!important;padding:14px!important;align-items:center;border-radius:5px}
+@media(max-width:700px){#mast #refresh-files{order:5;flex-basis:100%!important}}
 """
 
 
@@ -1175,11 +1221,37 @@ DEEP_INFO = t("Как в рецептах Forge Neo: блоки, подстро�
 DEVICES = [(t("авто (видеокарта, если есть)", "auto (GPU if available)"), "auto"), ("cuda", "cuda"), ("cpu", "cpu")]
 
 
+def request_shutdown():
+    queue = scheduler()
+    with queue.cv:
+        if queue.active or any(job.record["state"] == "waiting" for job in queue.pending.values()):
+            raise gr.Error(t("Сначала завершите или отмените задания в очереди.",
+                             "Finish or cancel queued jobs before exiting."))
+        if _closing.is_set():
+            raise gr.Error(t("Приложение завершает работу.", "Application is closing."))
+        _closing.set()
+    threading.Timer(1.2, os._exit, args=(0,)).start()
+    return gr.update(visible=False), gr.update(visible=True)
+
+
 def switch_lang(v):
-    if v == SET.get("lang"):
-        return gr.update()
+    if v not in ("ru", "en") or v == SET.get("lang"):
+        return gr.update(value=SET.get("lang", "en"))
+    queue = scheduler()
+    with queue.cv:
+        if queue.active or any(job.record["state"] == "waiting" for job in queue.pending.values()):
+            gr.Warning(t("Дождитесь завершения заданий перед сменой языка.",
+                         "Wait for queued jobs to finish before changing language."))
+            return gr.update(value=SET.get("lang", "en"))
+        if _closing.is_set():
+            return gr.update(value=SET.get("lang", "en"))
+        _closing.set()
     SET["lang"] = v
-    write_settings()
+    try:
+        write_settings()
+    except OSError:
+        _closing.clear()
+        raise
 
     def restart():
         if os.environ.get("ANIMA_RUNNER") == "1":
@@ -1207,9 +1279,27 @@ def build():
     with gr.Blocks(title="Anima Merger", fill_width=True, **({} if STYLE_AT_LAUNCH else {"css": CSS, "theme": gr.themes.Soft()})) as ui:
         with gr.Row(elem_id="mast"):
             gr.HTML(f'<div class="brand">{LOGO}AnimaMerger <small>v{VERSION}</small></div>')
-            lang = gr.Radio([("EN", "en"), ("RU", "ru")], value=SET.get("lang", "en"),
-                            show_label=False, container=False, elem_id="lang", scale=0, min_width=109)
-            refresh = gr.Button(t("↻  Обновить списки", "↻  Refresh files"), scale=0, min_width=180)
+            theme_btn = gr.Button(t("Сменить тему", "Toggle theme"), elem_id="theme-toggle", scale=0, min_width=44)
+            language = SET.get("lang", "en")
+            lang = gr.Dropdown([("Ru", "ru"), ("En", "en")], value=language, label=t("Язык", "Language"),
+                               show_label=False, container=False, filterable=False, allow_custom_value=False,
+                               elem_id="lang", elem_classes=[language], scale=0, min_width=102)
+            refresh = gr.Button(t("↻  Обновить списки", "↻  Refresh files"), elem_id="refresh-files", scale=0, min_width=180)
+            power = gr.Button(t("Выйти из AnimaMerger", "Quit AnimaMerger"), elem_id="power-btn", scale=0, min_width=44)
+        with gr.Row(visible=False, elem_id="exit-box") as confirm_exit:
+            gr.Markdown(t("**Завершить работу AnimaMerger?** Несохранённые поля формы будут сброшены.",
+                          "**Quit AnimaMerger?** Unsaved form values will be lost."))
+            dismiss = gr.Button(t("Отмена", "Cancel"), scale=0, min_width=115, elem_id="exit-cancel")
+            quit_app = gr.Button(t("Выключить AnimaMerger", "Quit AnimaMerger"), variant="stop",
+                                 scale=0, min_width=215, elem_id="exit-confirm")
+        goodbye = gr.Markdown(t("**AnimaMerger завершает работу.** Вкладку можно закрыть.",
+                                "**AnimaMerger is shutting down.** You can close this tab."), visible=False,
+                              elem_id="exit-status")
+        power.click(lambda: gr.update(visible=True), None, confirm_exit, queue=False, api_name=False)
+        dismiss.click(lambda: gr.update(visible=False), None, confirm_exit, queue=False, api_name=False)
+        quit_app.click(request_shutdown, None, [confirm_exit, goodbye], queue=False, api_name=False)
+        ui.load(None, None, None, js="() => (" + THEME_JS + ")(false)", queue=False)
+        theme_btn.click(None, None, None, js="() => (" + THEME_JS + ")(true)", queue=False)
         with gr.Accordion(t("Папки моделей, LoRA и результатов", "Model, LoRA and output folders"), open=False):
             with gr.Row():
                 models_dir = gr.Textbox(label=t("Модели", "Models"), value=SET["models_dir"])
@@ -1739,7 +1829,23 @@ def build():
             tb.submit(refresh_all, folders, targets)
             tb.blur(lambda a, b, c: save_settings(a, b, c), folders, None)
 
-        lang.change(switch_lang, lang, None, js="(v) => { setTimeout(() => location.reload(), 6000); return v; }")
+        lang.input(switch_lang, lang, lang, queue=False).success(None, lang, None, queue=False, js="""(v) => {
+            if (document.getElementById("lang").classList.contains(v)) return;
+            let tries = 0;
+            const waitForLanguage = async () => {
+                try {
+                    const res = await fetch(new URL("config", location.href), {cache: "no-store"});
+                    const config = await res.json();
+                    if (config.components.some(c => c.props.elem_id === "lang" && c.props.value === v)) {
+                        location.reload();
+                        return;
+                    }
+                } catch {}
+                if (++tries < 60) setTimeout(waitForLanguage, 750);
+                else location.reload();
+            };
+            setTimeout(waitForLanguage, 1500);
+        }""")
 
         def remember_dev(d):
             SET["device"] = d
