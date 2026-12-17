@@ -1947,5 +1947,6 @@ if __name__ == "__main__":
     kill_children_with_app()
     port = int(os.environ.get("ANIMA_MERGER_PORT", "7887"))
     build().queue().launch(server_name="127.0.0.1", server_port=port,
+                           favicon_path=str(Path(__file__).with_name("merger.svg")),
                            **({"css": CSS, "theme": gr.themes.Soft()} if STYLE_AT_LAUNCH else {}),
                            inbrowser=os.environ.get("ANIMA_NO_BROWSER") != "1")
